@@ -25,6 +25,7 @@ const uint WM_KILLFOCUS   = 0x0008;
 const uint WM_SYSKEYDOWN  = 0x0104;
 const uint WM_SYSKEYUP    = 0x0105;
 const uint WM_SYSCOMMAND  = 0x0112;
+const uint WM_DROPFILES   = 0x0233;
 const uint SC_KEYMENU     = 0xF100;
 
 // One notch of a detented wheel. Windows reports rotation in multiples of this
@@ -195,6 +196,7 @@ struct Win32Window
 	double scroll_delta;    // accumulated over the last getEvent call (+ = away)
 	double scroll_delta_x;  // the horizontal half (+ = right)
 	DString text;           // UTF-8 typed during the last getEvent call
+	DString drops;          // local paths dropped onto the window, one per line
 	// A WM_CHAR carries one UTF-16 code unit, so anything past the basic plane
 	// arrives as two messages. The first is held here until the second comes.
 	Char16 pending_surrogate;
@@ -236,6 +238,8 @@ fn LResult windowProc(HWnd hwnd, uint msg, WParam wparam, LParam lparam) @cname(
 			// A tapped Alt would open the window menu and hold up the frames.
 			if (((uint)wparam & 0xFFF0) == SC_KEYMENU) return 0;
 			return win32::defWindowProcW(hwnd, msg, wparam, lparam);
+		case WM_DROPFILES:
+			return 0;
 		default:
 			return win32::defWindowProcW(hwnd, msg, wparam, lparam);
 	}
@@ -348,12 +352,14 @@ fn Window? new(Params params, String name)
 		return FAILED_OPENING_WINDOW~;
 	}
 
+	if (shell32_load()) drag_accept_files(hwnd, 1);
+
 	HDc hdc = getDC(hwnd);
 	win32::showWindow(hwnd, SW_SHOW);
 	win32::updateWindow(hwnd);
 
 	return {
-		.src = { .hwnd = hwnd, .instance = instance, .hdc = hdc, .text = dstring::new(mem) },
+		.src = { .hwnd = hwnd, .instance = instance, .hdc = hdc, .text = dstring::new(mem), .drops = dstring::new(mem) },
 		.width = params.width,
 		.height = params.height,
 	};
@@ -487,6 +493,8 @@ fn EventMap Window.getEvent(&self, bool wait = false)
 				self.src.scroll_delta_x += (double)h_delta / WHEEL_DELTA;
 			case WM_MOUSEMOVE:
 				self.src.mouse_pos = { (float)(msg.lParam & 0xFFFF), (float)((msg.lParam >> 16) & 0xFFFF) };
+			case WM_DROPFILES:
+				self.receive_drop((HDrop)(uptr)msg.wParam);
 			default:
 		}
 	}
@@ -508,6 +516,7 @@ fn EventMap Window.getEvent(&self, bool wait = false)
 fn void Window.free(&self)
 {
 	self.src.text.free();
+	self.src.drops.free();
 	if (self.src.hdc != null)
 	{
 		releaseDC(self.src.hwnd, self.src.hdc);
@@ -1187,5 +1196,62 @@ fn void Window.set_clipboard(&self, String text)
 
 fn String Window.get_clipboard(&self, Allocator alloc) => local_clipboard.copy(alloc);
 
-// Dropped files are not reported by this backend yet.
-fn String Window.take_drops(&self, Allocator alloc) => "".copy(alloc);
+// Drag and drop via shell32.dll (WM_DROPFILES). Loaded dynamically so downstream
+// projects do not have to add shell32.lib to their link line.
+typedef HDrop = void*;
+alias FnDragAcceptFiles = fn void(HWnd hwnd, int accept);
+alias FnDragQueryFileW = fn uint(HDrop drop, uint index, Char16* file, uint buf_len);
+alias FnDragFinish = fn void(HDrop drop);
+
+FnDragAcceptFiles drag_accept_files @local;
+FnDragQueryFileW drag_query_file_w @local;
+FnDragFinish drag_finish @local;
+bool shell32_tried @local;
+
+fn bool shell32_load() @local
+{
+	if (!shell32_tried)
+	{
+		shell32_tried = true;
+		void* mod = loadLibraryA("shell32.dll");
+		if (mod != null)
+		{
+			drag_accept_files = (FnDragAcceptFiles)getProcAddress(mod, "DragAcceptFiles");
+			drag_query_file_w = (FnDragQueryFileW)getProcAddress(mod, "DragQueryFileW");
+			drag_finish = (FnDragFinish)getProcAddress(mod, "DragFinish");
+		}
+	}
+	return drag_accept_files != null && drag_query_file_w != null && drag_finish != null;
+}
+
+fn void Window.receive_drop(&self, HDrop drop)
+{
+	if ((void*)drop == null || !shell32_load()) return;
+	defer drag_finish(drop);
+	uint count = drag_query_file_w(drop, 0xFFFFFFFF, null, 0);
+	for (uint i = 0; i < count; i++)
+	{
+		uint len = drag_query_file_w(drop, i, null, 0);
+		if (len == 0) continue;
+		@pool()
+		{
+			Char16[] wide = mem::talloc_array(Char16, (sz)len + 1);
+			uint got = drag_query_file_w(drop, i, wide.ptr, len + 1);
+			if (got > 0)
+			{
+				if (try String utf8 = string::tfrom_utf16(wide[:got]))
+				{
+					self.src.drops.append(utf8);
+					self.src.drops.append_char('\n');
+				}
+			}
+		};
+	}
+}
+
+fn String Window.take_drops(&self, Allocator alloc)
+{
+	String paths = self.src.drops.str_view().copy(alloc);
+	self.src.drops.clear();
+	return paths;
+}

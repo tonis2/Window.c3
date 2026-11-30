@@ -15,8 +15,10 @@ module c3w @feat(LINUX);
  drag's offer is accepted as `text/uri-list` with the copy action; without an
  action the compositor treats the drop as refused and never sends it.
 
- **X11** (XDND), macOS and Windows do not report drops yet: `take_drops` is
- always empty there.
+ **X11**: XDND v5 via `XdndAware` and `XdndSelection`. `XdndEnter` checks for
+ `text/uri-list` (inline or in `XdndTypeList`), `XdndPosition` replies with
+ `XdndStatus` accepting copy, and `XdndDrop` converts `XdndSelection` into a
+ property whose `SelectionNotify` feeds `uri_list_paths` and sends `XdndFinished`.
 *>
 fn String Window.take_drops(&self, Allocator alloc)
 {
@@ -26,6 +28,11 @@ fn String Window.take_drops(&self, Allocator alloc)
 			WaylandWindow* wl = (WaylandWindow*)self.src.backend_data;
 			String paths = wl.drops.str_view().copy(alloc);
 			wl.drops.clear();
+			return paths;
+		case X11:
+			X11Window* x11 = (X11Window*)self.src.backend_data;
+			String paths = x11.drops.str_view().copy(alloc);
+			x11.drops.clear();
 			return paths;
 		default:
 			return "".copy(alloc);
@@ -149,4 +156,179 @@ fn int hex_value(char c) @private
 	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
 	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
 	return -1;
+}
+
+// --- X11 (XDND v5) -----------------------------------------------------------
+
+<* Advertise XDND v5 support on the X11 window and intern its protocol atoms. *>
+fn void x11_drop_init(X11Window* self)
+{
+	self.atom_xdnd_aware = x11_intern_atom(self.connection, "XdndAware");
+	self.atom_xdnd_enter = x11_intern_atom(self.connection, "XdndEnter");
+	self.atom_xdnd_position = x11_intern_atom(self.connection, "XdndPosition");
+	self.atom_xdnd_status = x11_intern_atom(self.connection, "XdndStatus");
+	self.atom_xdnd_leave = x11_intern_atom(self.connection, "XdndLeave");
+	self.atom_xdnd_drop = x11_intern_atom(self.connection, "XdndDrop");
+	self.atom_xdnd_finished = x11_intern_atom(self.connection, "XdndFinished");
+	self.atom_xdnd_selection = x11_intern_atom(self.connection, "XdndSelection");
+	self.atom_xdnd_type_list = x11_intern_atom(self.connection, "XdndTypeList");
+	self.atom_xdnd_action_copy = x11_intern_atom(self.connection, "XdndActionCopy");
+	self.atom_uri_list = x11_intern_atom(self.connection, "text/uri-list");
+	self.atom_xdnd_property = x11_intern_atom(self.connection, "_C3W_DND_DROP");
+	if (self.atom_xdnd_aware == 0) return;
+
+	uint version = 5;
+	xcbChangeProperty(
+		self.connection,
+		XcbProp.PROP_MODE_REPLACE,
+		self.window,
+		self.atom_xdnd_aware,
+		X_ATOM_ATOM,
+		32,
+		1,
+		(char*)&version
+	);
+	xcbFlush(self.connection);
+}
+
+fn bool x11_source_offers_uri(X11Window* self, uint source) @local
+{
+	if (source == 0 || self.atom_xdnd_type_list == 0 || !x11_clipboard_load(self)) return false;
+	void* reply = xcbGetPropertyReply(
+		self.connection,
+		xcbGetProperty(self.connection, 0, source, self.atom_xdnd_type_list, X_ATOM_ATOM, 0, 1024),
+		null
+	);
+	if (reply == null) return false;
+	defer free(reply);
+	int bytes = xcbGetPropertyValueLength(reply);
+	if (bytes < 4) return false;
+	uint* atoms = (uint*)xcbGetPropertyValue(reply);
+	if (atoms == null) return false;
+	int count = bytes / 4;
+	for (int i = 0; i < count; i++)
+	{
+		if (atoms[i] == self.atom_uri_list) return true;
+	}
+	return false;
+}
+
+fn void x11_send_xdnd_finished(X11Window* self, bool accepted) @local
+{
+	uint source = self.xdnd_source;
+	self.xdnd_source = 0;
+	self.xdnd_has_uri = false;
+	if (source == 0 || self.atom_xdnd_finished == 0 || !x11_clipboard_load(self)) return;
+	WmStateEvent finished = {
+		.response_type = 33,
+		.format = 32,
+		.window = source,
+		.type = self.atom_xdnd_finished,
+		.data0 = (uint)(uptr)self.window,
+		.data1 = accepted ? 1 : 0,
+		.data2 = accepted ? self.atom_xdnd_action_copy : 0,
+	};
+	xcbSendEventRaw(self.connection, 0, source, 0, &finished);
+	xcbFlush(self.connection);
+}
+
+<* Handle XDND ClientMessages (Enter, Position, Leave, Drop). *>
+fn void x11_drop_client_message(X11Window* self, WmStateEvent* msg)
+{
+	if (self.atom_xdnd_aware == 0 || msg.type == 0) return;
+
+	if (msg.type == self.atom_xdnd_enter)
+	{
+		self.xdnd_source = msg.data0;
+		self.xdnd_version = (msg.data1 >> 24) & 0xFF;
+		self.xdnd_has_uri = false;
+		if (self.atom_uri_list == 0) return;
+		if ((msg.data1 & 1) != 0)
+		{
+			self.xdnd_has_uri = x11_source_offers_uri(self, self.xdnd_source);
+		}
+		else
+		{
+			self.xdnd_has_uri = msg.data2 == self.atom_uri_list
+				|| msg.data3 == self.atom_uri_list
+				|| msg.data4 == self.atom_uri_list;
+		}
+		return;
+	}
+
+	if (msg.type == self.atom_xdnd_position)
+	{
+		if (!x11_clipboard_load(self)) return;
+		if (msg.data0 != 0) self.xdnd_source = msg.data0;
+		if (self.xdnd_source == 0) return;
+		WmStateEvent status = {
+			.response_type = 33,
+			.format = 32,
+			.window = self.xdnd_source,
+			.type = self.atom_xdnd_status,
+			.data0 = (uint)(uptr)self.window,
+			.data1 = self.xdnd_has_uri ? 1 : 0,
+			.data2 = 0,
+			.data3 = 0,
+			.data4 = self.xdnd_has_uri ? self.atom_xdnd_action_copy : 0,
+		};
+		xcbSendEventRaw(self.connection, 0, self.xdnd_source, 0, &status);
+		xcbFlush(self.connection);
+		return;
+	}
+
+	if (msg.type == self.atom_xdnd_leave)
+	{
+		self.xdnd_source = 0;
+		self.xdnd_has_uri = false;
+		return;
+	}
+
+	if (msg.type == self.atom_xdnd_drop)
+	{
+		if (msg.data0 != 0) self.xdnd_source = msg.data0;
+		if (!self.xdnd_has_uri || !x11_clipboard_load(self))
+		{
+			x11_send_xdnd_finished(self, false);
+			return;
+		}
+		uint time = self.xdnd_version >= 1 ? msg.data2 : 0;
+		xcbConvertSelection(
+			self.connection,
+			(uint)(uptr)self.window,
+			self.atom_xdnd_selection,
+			self.atom_uri_list,
+			self.atom_xdnd_property,
+			time
+		);
+		xcbFlush(self.connection);
+	}
+}
+
+<* Read the converted XdndSelection property and finish the drop handshake. *>
+fn void x11_drop_selection(X11Window* self, KeyPressEvent* event)
+{
+	SelectionNotifyEvent* notify = (SelectionNotifyEvent*)event;
+	if (self.atom_xdnd_selection == 0 || notify.selection != self.atom_xdnd_selection) return;
+	bool accepted = false;
+	if (notify.property != 0 && x11_clipboard_load(self))
+	{
+		void* reply = xcbGetPropertyReply(
+			self.connection,
+			xcbGetProperty(self.connection, 1, (uint)(uptr)self.window, notify.property, 0, 0, 1 << 24),
+			null
+		);
+		if (reply != null)
+		{
+			int len = xcbGetPropertyValueLength(reply);
+			char* value = (char*)xcbGetPropertyValue(reply);
+			if (len > 0 && value != null)
+			{
+				uri_list_paths((String)value[:len], &self.drops);
+				accepted = true;
+			}
+			free(reply);
+		}
+	}
+	x11_send_xdnd_finished(self, accepted);
 }

@@ -68,6 +68,87 @@ fn void swallow_key(ObjId self, ObjSel cmd, NSEvent event) @local
 // a signed char — see the GetBool note in objc.c3.
 fn char accepts_first_responder(ObjId self, ObjSel cmd) @local => 1;
 
+// Files dropped onto the content view, one POSIX path per line. One buffer for
+// the process — same single-window arrangement as `close_requested` above.
+DString darwin_drops @local;
+bool darwin_drops_ready @local;
+
+const ulong NS_DRAG_OPERATION_NONE = 0;
+const ulong NS_DRAG_OPERATION_COPY = 1;
+const ZString PASTEBOARD_TYPE_FILE_URL = "public.file-url";
+
+fn ObjId ns_file_url_type() @local
+{
+	NSString s = new_object("NSString");
+	s.stringWithUTF8String(PASTEBOARD_TYPE_FILE_URL);
+	return s.id;
+}
+
+// -[NSDraggingDestination draggingEntered:] and draggingUpdated: — accept copy
+// when the drag's pasteboard carries at least one file URL.
+fn ulong on_dragging_entered(ObjId self, ObjSel cmd, ObjId sender) @local
+{
+	if (!sender) return NS_DRAG_OPERATION_NONE;
+	ObjId pb = objc::msg_send(sender, GetPtr, "draggingPasteboard");
+	if (!pb) return NS_DRAG_OPERATION_NONE;
+	ObjId items = objc::msg_send(pb, GetPtr, "pasteboardItems");
+	if (!items) return NS_DRAG_OPERATION_NONE;
+	ObjId file_type = ns_file_url_type();
+	ulong count = objc::msg_send(items, GetULong, "count");
+	for (ulong i = 0; i < count; i++)
+	{
+		ObjId item = objc::msg_send(items, SendULong, "objectAtIndex:", i);
+		if (item && (void*)objc::msg_send(item, SendId, "stringForType:", file_type) != null)
+		{
+			return NS_DRAG_OPERATION_COPY;
+		}
+	}
+	return NS_DRAG_OPERATION_NONE;
+}
+
+// -[NSDraggingDestination performDragOperation:] — resolve every dropped file
+// URL (including Finder's file:///.file/id=... reference URLs) to a POSIX path.
+fn char on_perform_drag(ObjId self, ObjSel cmd, ObjId sender) @local
+{
+	if (!sender) return 0;
+	ObjId pb = objc::msg_send(sender, GetPtr, "draggingPasteboard");
+	if (!pb) return 0;
+	ObjId items = objc::msg_send(pb, GetPtr, "pasteboardItems");
+	if (!items) return 0;
+	ObjClass url_cls = objc::getClass("NSURL");
+	if ((void*)url_cls == null) return 0;
+
+	if (!darwin_drops_ready)
+	{
+		darwin_drops = dstring::new(mem);
+		darwin_drops_ready = true;
+	}
+
+	ObjId file_type = ns_file_url_type();
+	ulong count = objc::msg_send(items, GetULong, "count");
+	bool took = false;
+	for (ulong i = 0; i < count; i++)
+	{
+		ObjId item = objc::msg_send(items, SendULong, "objectAtIndex:", i);
+		if (!item) continue;
+		ObjId url_str = objc::msg_send(item, SendId, "stringForType:", file_type);
+		if (!url_str) continue;
+		ObjId url = objc::msg_send(url_cls, SendId, "URLWithString:", url_str);
+		if (!url) continue;
+		ObjId file_url = objc::msg_send(url, GetPtr, "filePathURL");
+		if (!file_url) file_url = url;
+		if (objc::msg_send(file_url, GetBool, "isFileURL") == 0) continue;
+		ObjId path_str = objc::msg_send(file_url, GetPtr, "path");
+		if (!path_str) continue;
+		ZString utf8 = (ZString)objc::msg_send(path_str, GetPtr, "UTF8String");
+		if (utf8 == null || utf8[0] == 0) continue;
+		darwin_drops.append(utf8.str_view());
+		darwin_drops.append_char('\n');
+		took = true;
+	}
+	return took ? 1 : 0;
+}
+
 // windowWillResize:toSize: — accept whatever size the drag proposes. Nothing is
 // recorded here: AppKit calls this many times a second for the whole of a live
 // resize, and the host reads the size it settled on off the surface instead.
@@ -150,6 +231,9 @@ fn Window? new(Params params, String name)
 		view_cls.add_method("acceptsFirstResponder", &accepts_first_responder, "c@:")!!;
 		view_cls.add_method("keyDown:", &swallow_key, "v@:@")!!;
 		view_cls.add_method("keyUp:", &swallow_key, "v@:@")!!;
+		view_cls.add_method("draggingEntered:", &on_dragging_entered, "Q@:@")!!;
+		view_cls.add_method("draggingUpdated:", &on_dragging_entered, "Q@:@")!!;
+		view_cls.add_method("performDragOperation:", &on_perform_drag, "c@:@")!!;
 		objc::registerClassPair(view_cls.cls);
 	}
 
@@ -163,10 +247,26 @@ fn Window? new(Params params, String name)
 		// the one CAMetalLayer derives its drawable size from.
 		win.set_view(view);
 		win.make_first_responder(view);
+		ObjClass arr_cls = objc::getClass("NSArray");
+		if ((void*)arr_cls != null)
+		{
+			ObjId types = objc::msg_send(arr_cls, SendId, "arrayWithObject:", ns_file_url_type());
+			if ((void*)types != null) objc::msg_send(view.id, SendId, "registerForDraggedTypes:", types);
+		}
 		// setContentView: retained it, so the window owns the view from here
 		// and releasing it with the window is enough. `src.view` outlives this
 		// only because the window holds it.
 		view.release();
+	}
+
+	if (!darwin_drops_ready)
+	{
+		darwin_drops = dstring::new(mem);
+		darwin_drops_ready = true;
+	}
+	else
+	{
+		darwin_drops.clear();
 	}
 
 	CALayer layer = new_object("CAMetalLayer");
@@ -773,6 +873,11 @@ fn void Window.free(&self)
 {
 	self.setPointerLock(false);
 	self.src.text.free();
+	if (darwin_drops_ready)
+	{
+		darwin_drops.free();
+		darwin_drops_ready = false;
+	}
 	self.src.layer.release();
 	self.src.window.release();
 }
@@ -1182,5 +1287,10 @@ fn void Window.set_clipboard(&self, String text)
 
 fn String Window.get_clipboard(&self, Allocator alloc) => local_clipboard.copy(alloc);
 
-// Dropped files are not reported by this backend yet.
-fn String Window.take_drops(&self, Allocator alloc) => "".copy(alloc);
+fn String Window.take_drops(&self, Allocator alloc)
+{
+	if (!darwin_drops_ready || darwin_drops.len() == 0) return "".copy(alloc);
+	String paths = darwin_drops.str_view().copy(alloc);
+	darwin_drops.clear();
+	return paths;
+}

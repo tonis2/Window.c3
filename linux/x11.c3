@@ -51,6 +51,25 @@ struct X11Window
 	bool clip_owned;
 	KeyPressEvent*[64] stash;
 	int stash_count;
+	// Drag and drop (XDND v5, see drop.c3): protocol atoms interned at creation,
+	// the active drag's source window and whether it offered `text/uri-list`,
+	// and local paths dropped and not yet taken, one per line.
+	uint atom_xdnd_aware;
+	uint atom_xdnd_enter;
+	uint atom_xdnd_position;
+	uint atom_xdnd_status;
+	uint atom_xdnd_leave;
+	uint atom_xdnd_drop;
+	uint atom_xdnd_finished;
+	uint atom_xdnd_selection;
+	uint atom_xdnd_type_list;
+	uint atom_xdnd_action_copy;
+	uint atom_uri_list;
+	uint atom_xdnd_property;
+	uint xdnd_source;
+	uint xdnd_version;
+	bool xdnd_has_uri;
+	DString drops;
 	// The screen's root window. `_NET_WM_STATE` is a message to the root rather
 	// than to us — the window manager is the one acting on it.
 	uint root;
@@ -479,8 +498,10 @@ fn X11Window? x11_create(Params params, String name)
 		.shape_cursor = CursorShape.ARROW,
 		.text = dstring::new(mem),
 		.clip_text = dstring::new(mem),
+		.drops = dstring::new(mem),
 	};
 
+	x11_drop_init(&response);
 	x11_init_xkb(&response);
 	return response;
 }
@@ -657,6 +678,8 @@ fn void x11_handleEvent(X11Window* self, KeyPressEvent* event)
 			x11_selection_clear(self, event);
 		case 30: // SelectionRequest
 			x11_selection_request(self, event);
+		case 31: // SelectionNotify
+			x11_drop_selection(self, event);
 		case 33: // ClientMessage
 			{
 				ClientMessageEvent* msg = (ClientMessageEvent*)event;
@@ -667,7 +690,9 @@ fn void x11_handleEvent(X11Window* self, KeyPressEvent* event)
 				if (self.wm_delete_window != 0 && msg.data0 == self.wm_delete_window)
 				{
 					self.close_requested = true;
+					break;
 				}
+				x11_drop_client_message(self, (WmStateEvent*)event);
 			}
 		default:
 			break;
@@ -1078,6 +1103,7 @@ fn void x11_free(X11Window* self)
 	if (self.blank_cursor != 0 && xFreeCursor != null) xFreeCursor(self.display, self.blank_cursor);
 	self.text.free();
 	self.clip_text.free();
+	self.drops.free();
 	for (int i = 0; i < self.stash_count; i++) free(self.stash[i]);
 	self.stash_count = 0;
 	xkb_free(self.xkb_context, self.xkb_keymap, self.xkb_state);

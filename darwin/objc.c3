@@ -13,6 +13,7 @@ alias SendEvent = fn ObjId(ObjId, ObjSel, NSEvent);
 alias SendId = fn ObjId(ObjId, ObjSel, ObjId);
 alias SendIdId = fn ObjId(ObjId, ObjSel, ObjId, ObjId);
 alias SendInt = fn ObjId(ObjId, ObjSel, int);
+alias SendULong = fn ObjId(ObjId, ObjSel, ulong);
 alias SendPtr = fn ObjId(ObjId, ObjSel, void*);
 alias SendSelector = fn ObjId(ObjId, ObjSel, ObjSel);
 alias SendSize = fn ObjId(ObjId, ObjSel, NSSize);
