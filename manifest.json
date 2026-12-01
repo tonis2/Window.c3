@@ -1,5 +1,6 @@
 {
 	"provides": "c3w",
+	"version": "0.0.6",
 	"targets": {
 		"android-aarch64": {
 			"sources": ["android/main.c3", "main.c3"],
