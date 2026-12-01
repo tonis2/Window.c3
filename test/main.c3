@@ -1,20 +1,13 @@
 import c3w;
-import std;
 
 fn void main(String[] args)
 {
-	c3w::Window win = c3w::new(params: { .width = 900, .height = 600, .x = 0, .y = 0 }, name: "Window")!!;
-
+	c3w::Window win = c3w::new({ .width = 900, .height = 600 }, "Window")!!;
 	defer win.free();
 
-	bool running = true;
-	while (running)
+	while (!win.should_close())
 	{
-		c3w::EventMap event_map = win.getEvent();
-
-		if (event_map.is_pressed(ESCAPE) || win.should_close())
-		{
-			running = false;
-		}
+		c3w::KeyState keys = win.poll();
+		if (keys.is_pressed(ESCAPE)) break;
 	}
 }

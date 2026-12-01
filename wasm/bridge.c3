@@ -1,13 +1,12 @@
-module c3w @feat(WASM);
+<*
+ Embedded c3w.js bridge source exported to host pages on WASM targets.
+*>
+module c3w::wasm @feat(WASM);
 
-const char[] BRIDGE_JS = $embed( "c3w.js" );
+const char[] BRIDGE_JS = $embed("c3w.js");
 
-fn char* get_bridge_js() @export("get_bridge_js")
-{
-	return &BRIDGE_JS[0];
-}
+<* Pointer to the embedded c3w.js source bytes. *>
+fn char* get_bridge_js() @export("get_bridge_js") => BRIDGE_JS.ptr;
 
-fn uint get_bridge_js_len() @export("get_bridge_js_len")
-{
-	return (uint)BRIDGE_JS.len;
-}
+<* Byte length of the embedded c3w.js source. *>
+fn uint get_bridge_js_len() @export("get_bridge_js_len") => (uint)BRIDGE_JS.len;

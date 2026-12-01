@@ -1,63 +1,31 @@
-module c3w @feat(LINUX);
-import std::io;
-
 <*
- The system clipboard, as text.
-
- `set_clipboard` takes ownership of the clipboard for this window and answers
- whoever asks for it from then on; `get_clipboard` asks whoever owns it and
- waits (up to about a second) for the answer. Only text is offered and taken:
- UTF-8, with the plain-text names older clients look for.
-
- **Wayland**: `wl_data_device`. Setting needs the serial of a recent key or
- button event of this window's, which the compositor checks - a paste bound to
- a key press satisfies it without anyone thinking about it. The compositor
- only tells a client what is on the clipboard while it has keyboard focus.
-
- **X11**: the CLIPBOARD selection. The answer to a request arrives as an event,
- so `get_clipboard` reads events until it comes; any other event it meets on
- the way is kept for the next `getEvent`, not lost.
+ Wayland clipboard (wl_data_device) and shared offer-pipe reader.
 *>
-fn void Window.set_clipboard(&self, String text)
-{
-	switch (self.src.backend)
-	{
-		case WAYLAND: wayland_set_clipboard((WaylandWindow*)self.src.backend_data, text);
-		case X11:     x11_set_clipboard((X11Window*)self.src.backend_data, text);
-		default:      break;
-	}
-}
+module c3w::wayland @feat(LINUX);
+import c3w, c3w::linux, libc;
 
-<*
- What the clipboard holds, as text, allocated with `alloc`. Empty when it holds
- nothing, holds something that is not text, or its owner did not answer.
-*>
-fn String Window.get_clipboard(&self, Allocator alloc)
-{
-	switch (self.src.backend)
-	{
-		case WAYLAND: return wayland_get_clipboard((WaylandWindow*)self.src.backend_data, alloc);
-		case X11:     return x11_get_clipboard((X11Window*)self.src.backend_data, alloc);
-		default:      return "".copy(alloc);
-	}
-}
+const int CLIPBOARD_WAIT_POLLS = 20; // 20 x 50 ms = ~1 second timeout
 
-// How long a paste waits for the clipboard's owner, in 50 ms polls.
-const int CLIPBOARD_WAIT_POLLS = 20;
+constset DataDeviceMgrOp : inline uint { CREATE_DATA_SOURCE = 0, GET_DATA_DEVICE = 1 }
+constset DataDeviceOp : inline uint    { SET_SELECTION = 1, RELEASE = 2 }
+constset DataOfferOp : inline uint     { ACCEPT = 0, RECEIVE = 1, DESTROY = 2, FINISH = 3, SET_ACTIONS = 4 }
+constset DataSourceOp : inline uint    { OFFER = 0, DESTROY = 1 }
 
-// --- Wayland -----------------------------------------------------------------
+const ZString MIME_UTF8 @local = "text/plain;charset=utf-8";
+const ZString[5] MIME_OFFERED @local = {
+	"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING",
+};
 
-// What a wl_data_offer said it can be read as. One per offer the compositor
-// makes, the listener's data, freed with the offer.
+<* MIME capabilities advertised by one wl_data_offer. Owned by WaylandWindow.offers. *>
 struct ClipOffer
 {
 	Proxy proxy;
-	bool utf8;  // text/plain;charset=utf-8 or UTF8_STRING
-	bool plain; // text/plain, TEXT or STRING
-	bool uri_list; // text/uri-list: files, when it is a drag
+	bool utf8;
+	bool plain;
+	bool uri_list;
 }
 
-struct DataDeviceListener
+struct DataDeviceListener @local
 {
 	void* data_offer;
 	void* enter;
@@ -67,14 +35,14 @@ struct DataDeviceListener
 	void* selection;
 }
 
-struct DataOfferListener
+struct DataOfferListener @local
 {
 	void* offer;
 	void* source_actions;
 	void* action;
 }
 
-struct DataSourceListener
+struct DataSourceListener @local
 {
 	void* target;
 	void* send;
@@ -84,341 +52,314 @@ struct DataSourceListener
 	void* action;
 }
 
-DataDeviceListener dataDeviceListener = { &ddDataOffer, &ddEnter, &ddLeave, &ddMotion, &ddDrop, &ddSelection };
-DataOfferListener dataOfferListener = { &offerMime, &noop, &noop };
-DataSourceListener dataSourceListener = { &noop, &sourceSend, &sourceCancelled, &noop, &noop, &noop };
+DataDeviceListener data_device_listener @local = { &on_dd_offer, &on_dd_enter, &on_dd_leave, &on_dd_motion, &on_dd_drop, &on_dd_selection };
+DataOfferListener data_offer_listener @local   = { &on_offer_mime, &noop_callback, &noop_callback };
+DataSourceListener data_source_listener @local = { &noop_callback, &on_source_send, &on_source_cancelled, &noop_callback, &noop_callback, &noop_callback };
 
-const ZString MIME_UTF8 = "text/plain;charset=utf-8";
-const ZString[5] MIME_OFFERED = { "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING" };
-
-fn void clip_offer_free(ClipOffer* offer) @private
+fn void WaylandWindow.free_offer(&self, ClipOffer* offer)
 {
-	if (offer == null) return;
-	// wl_data_offer.destroy, opcode 2.
-	proxy_marshal_flags(offer.proxy, 2, null, proxy_get_version(offer.proxy), WL_MARSHAL_FLAG_DESTROY);
-	free(offer);
+	if (!offer) return;
+	if (self.selection_offer == offer) self.selection_offer = null;
+	if (self.dnd_offer == offer) self.dnd_offer = null;
+	self.offers.remove_item(offer);
+	wl_destroy(&offer.proxy, DataOfferOp.DESTROY);
+	mem::free(offer);
 }
 
-fn void ddDataOffer(WaylandWindow* self, Proxy device, Proxy offer) @private
+fn void on_dd_offer(WaylandWindow* self, Proxy device, Proxy offer) @local
 {
 	ClipOffer* state = mem::new(ClipOffer);
 	*state = { .proxy = offer };
-	proxy_add_listener(offer, &dataOfferListener, state);
+	self.offers.push(state);
+	wl.wl_proxy_add_listener(offer, &data_offer_listener, state);
 }
 
-fn void offerMime(ClipOffer* state, Proxy offer, char* mime) @private
+fn void on_offer_mime(ClipOffer* state, Proxy offer, ZString mime) @local
 {
-	String name = ((ZString)mime).str_view();
+	String name = mime.str_view();
 	if (name == "text/plain;charset=utf-8" || name == "UTF8_STRING") state.utf8 = true;
 	if (name == "text/plain" || name == "TEXT" || name == "STRING") state.plain = true;
 	if (name == "text/uri-list") state.uri_list = true;
 }
 
-// A drag entering the window. Its offer is held until the drag leaves or
-// drops, and a list of files is accepted (see drop.c3).
-fn void ddEnter(WaylandWindow* self, Proxy device, uint serial, Surface surface, int x, int y, Proxy offer) @private
+fn void on_dd_enter(WaylandWindow* self, Proxy device, uint serial, Surface surface, CInt x, CInt y, Proxy offer) @local
 {
-	clip_offer_free(self.dnd_offer);
-	self.dnd_offer = offer != null ? (ClipOffer*)proxy_get_user_data(offer) : null;
-	// The pointer belongs to the drag while it lasts, so wl_pointer says
-	// nothing: this is where the cursor is.
+	self.free_offer(self.dnd_offer);
+	self.dnd_offer = offer ? (ClipOffer*)wl.wl_proxy_get_user_data(offer) : null;
 	self.mouse_pos = { (float)fixed_to_double(x), (float)fixed_to_double(y) };
-	wayland_drop_enter(self, serial);
+	self.drop_enter(serial);
 }
 
-fn void ddMotion(WaylandWindow* self, Proxy device, uint time, int x, int y) @private
+fn void on_dd_motion(WaylandWindow* self, Proxy device, uint time, CInt x, CInt y) @local
 {
 	self.mouse_pos = { (float)fixed_to_double(x), (float)fixed_to_double(y) };
 }
 
-fn void ddLeave(WaylandWindow* self, Proxy device) @private
+fn void on_dd_leave(WaylandWindow* self, Proxy device) @local
 {
-	clip_offer_free(self.dnd_offer);
-	self.dnd_offer = null;
+	self.free_offer(self.dnd_offer);
 }
 
-fn void ddDrop(WaylandWindow* self, Proxy device) @private
+fn void on_dd_drop(WaylandWindow* self, Proxy device) @local
 {
-	wayland_drop_receive(self, self.dnd_offer);
-	clip_offer_free(self.dnd_offer);
-	self.dnd_offer = null;
+	self.drop_receive(self.dnd_offer);
+	self.free_offer(self.dnd_offer);
 }
 
-fn void ddSelection(WaylandWindow* self, Proxy device, Proxy offer) @private
+fn void on_dd_selection(WaylandWindow* self, Proxy device, Proxy offer) @local
 {
-	ClipOffer* next = offer != null ? (ClipOffer*)proxy_get_user_data(offer) : null;
+	ClipOffer* next = offer ? (ClipOffer*)wl.wl_proxy_get_user_data(offer) : null;
 	if (next == self.selection_offer) return;
-	clip_offer_free(self.selection_offer);
+	self.free_offer(self.selection_offer);
 	self.selection_offer = next;
 }
 
-fn void sourceSend(WaylandWindow* self, Proxy source, char* mime, int fd) @private
+fn void on_source_send(WaylandWindow* self, Proxy source, ZString mime, CInt fd) @local
 {
+	defer libc::close(fd);
 	String text = self.clip_text.str_view();
-	usz done = 0;
+	sz done = 0;
 	while (done < text.len)
 	{
-		sz wrote = write_fd(fd, &text[done], text.len - done);
+		sz wrote = libc::write(fd, &text[done], (usz)(text.len - done));
 		if (wrote <= 0) break;
-		done += (usz)wrote;
+		done += wrote;
 	}
-	close_fd(fd);
 }
 
-fn void sourceCancelled(WaylandWindow* self, Proxy source) @private
+fn void on_source_cancelled(WaylandWindow* self, Proxy source) @local
 {
 	if (source == self.clip_source) self.clip_source = null;
-	// wl_data_source.destroy, opcode 1.
-	proxy_marshal_flags(source, 1, null, proxy_get_version(source), WL_MARSHAL_FLAG_DESTROY);
+	Proxy s = source;
+	wl_destroy(&s, DataSourceOp.DESTROY);
 }
 
-<*
- Make the seat's data device, once the registry has given both halves.
-*>
-fn void wayland_clipboard_init(WaylandWindow* self)
+<* Request a MIME payload from a wl_data_offer over a pipe and append it to out. *>
+fn void WaylandWindow.read_offer(&self, Proxy offer, ZString mime, DString* out)
 {
-	if (self.data_device != null || self.data_device_manager == null || self.seat == null) return;
-	if (wl_data_device_interface == null || proxy_get_user_data == null) return;
-	// wl_data_device_manager.get_data_device, opcode 1.
-	self.data_device = proxy_marshal_flags(self.data_device_manager, 1, wl_data_device_interface,
-		proxy_get_version(self.data_device_manager), 0, null, self.seat);
-	if (self.data_device != null) proxy_add_listener(self.data_device, &dataDeviceListener, self);
-}
+	CInt[2] fds = { -1, -1 };
+	if (linux::pipe2(&fds, linux::O_CLOEXEC) != 0) return;
 
-fn void wayland_set_clipboard(WaylandWindow* self, String text)
-{
-	wayland_clipboard_init(self);
-	if (self.data_device == null || wl_data_source_interface == null) return;
-	self.clip_text.clear();
-	self.clip_text.append(text);
+	(void)wl_call(offer, DataOfferOp.RECEIVE, null, mime, fds[1]);
+	wl.wl_display_flush(self.display);
+	libc::close(fds[1]);
+	defer libc::close(fds[0]);
 
-	// wl_data_device_manager.create_data_source, opcode 0; then an offer
-	// (opcode 0) for each name the text answers to.
-	Proxy source = proxy_marshal_flags(self.data_device_manager, 0, wl_data_source_interface,
-		proxy_get_version(self.data_device_manager), 0, null);
-	if (source == null) return;
-	proxy_add_listener(source, &dataSourceListener, self);
-	foreach (mime : MIME_OFFERED) proxy_marshal_flags(source, 0, null, proxy_get_version(source), 0, (char*)mime);
-	// wl_data_device.set_selection(source, serial), opcode 1. The source it
-	// replaces is cancelled by the compositor, which is where it is destroyed.
-	proxy_marshal_flags(self.data_device, 1, null, proxy_get_version(self.data_device), 0, source, self.input_serial);
-	self.clip_source = source;
-	display_flush(self.display);
-}
-
-fn String wayland_get_clipboard(WaylandWindow* self, Allocator alloc)
-{
-	// Our own selection is answered from here: a read through the compositor
-	// would wait on this very thread to write the other end.
-	if (self.clip_source != null) return self.clip_text.str_view().copy(alloc);
-
-	// The compositor may have said something since the last poll.
-	dispatch_pending(self.display);
-	ClipOffer* offer = self.selection_offer;
-	if (offer == null || (!offer.utf8 && !offer.plain)) return "".copy(alloc);
-
-	int[2] fds = { -1, -1 };
-	if (pipe2(&fds[0], O_CLOEXEC) != 0) return "".copy(alloc);
-	// wl_data_offer.receive(mime, fd), opcode 1.
-	ZString mime = offer.utf8 ? MIME_UTF8 : "text/plain";
-	proxy_marshal_flags(offer.proxy, 1, null, proxy_get_version(offer.proxy), 0, (char*)mime, fds[1]);
-	display_flush(self.display);
-	close_fd(fds[1]);
-
-	DString text = dstring::new(alloc);
 	char[4096] chunk;
 	for (int waited = 0; waited < CLIPBOARD_WAIT_POLLS;)
 	{
-		PollFd[1] watch = { { .fd = fds[0], .events = POLLIN, .revents = 0 } };
-		if (poll(&watch[0], 1, 50) <= 0)
+		PollFd watch = { .fd = fds[0], .events = PollEvent.IN };
+		if (linux::poll(&watch, 1, 50) <= 0)
 		{
 			waited++;
 			continue;
 		}
-		sz got = read_fd(fds[0], &chunk[0], chunk.len);
+		sz got = libc::read(fds[0], &chunk[0], chunk.len);
 		if (got <= 0) break;
-		text.append(chunk[:got]);
+		out.append(chunk[:got]);
 	}
-	close_fd(fds[0]);
-	String result = text.str_view().copy(alloc);
-	text.free();
-	return result;
 }
 
-fn void wayland_clipboard_free(WaylandWindow* self)
+fn void WaylandWindow.clipboard_init(&self)
 {
-	clip_offer_free(self.selection_offer);
-	clip_offer_free(self.dnd_offer);
+	if (self.data_device || !self.data_device_manager || !self.seat) return;
+	self.data_device = wl_call(
+		self.data_device_manager, DataDeviceMgrOp.GET_DATA_DEVICE,
+		wl.wl_data_device_interface, null, self.seat
+	);
+	if (self.data_device) wl.wl_proxy_add_listener(self.data_device, &data_device_listener, self);
+}
+
+fn void WaylandWindow.set_clipboard(&self, String text) @dynamic
+{
+	self.clipboard_init();
+	if (!self.data_device) return;
+
+	self.clip_text.clear();
+	self.clip_text.append(text);
+
+	Proxy source = wl_call(
+		self.data_device_manager, DataDeviceMgrOp.CREATE_DATA_SOURCE,
+		wl.wl_data_source_interface, null
+	);
+	if (!source) return;
+	wl.wl_proxy_add_listener(source, &data_source_listener, self);
+	foreach (mime : MIME_OFFERED) (void)wl_call(source, DataSourceOp.OFFER, null, mime);
+
+	(void)wl_call(self.data_device, DataDeviceOp.SET_SELECTION, null, source, self.input_serial);
+	self.clip_source = source;
+	wl.wl_display_flush(self.display);
+}
+
+fn String WaylandWindow.clipboard(&self, Allocator allocator) @dynamic
+{
+	if (self.clip_source)
+	{
+		String view = self.clip_text.str_view();
+		return view.len > 0 ? view.copy(allocator) : {};
+	}
+
+	wl.wl_display_dispatch_pending(self.display);
+	ClipOffer* offer = self.selection_offer;
+	if (!offer || (!offer.utf8 && !offer.plain)) return {};
+
+	@pool()
+	{
+		DString text = dstring::temp();
+		self.read_offer(offer.proxy, offer.utf8 ? MIME_UTF8 : "text/plain", &text);
+		String view = text.str_view();
+		return view.len > 0 ? view.copy(allocator) : {};
+	};
+}
+
+fn void WaylandWindow.clipboard_free(&self)
+{
+	foreach (offer : self.offers)
+	{
+		wl_destroy(&offer.proxy, DataOfferOp.DESTROY);
+		mem::free(offer);
+	}
+	self.offers.free();
 	self.selection_offer = null;
 	self.dnd_offer = null;
-	if (self.clip_source != null)
+
+	wl_destroy(&self.clip_source, DataSourceOp.DESTROY);
+	if (self.data_device)
 	{
-		proxy_marshal_flags(self.clip_source, 1, null, proxy_get_version(self.clip_source), WL_MARSHAL_FLAG_DESTROY);
-		self.clip_source = null;
+		if (wl.wl_proxy_get_version(self.data_device) >= 2) { wl_destroy(&self.data_device, DataDeviceOp.RELEASE); }
+		else { wl_proxy_drop(&self.data_device); }
 	}
-	if (self.data_device != null)
-	{
-		// wl_data_device.release (opcode 2) from v2; a plain destroy before.
-		if (proxy_get_version(self.data_device) >= 2)
-		{
-			proxy_marshal_flags(self.data_device, 2, null, proxy_get_version(self.data_device), WL_MARSHAL_FLAG_DESTROY);
-		}
-		else
-		{
-			proxy_destroy(self.data_device);
-		}
-		self.data_device = null;
-	}
-	if (self.data_device_manager != null) proxy_destroy(self.data_device_manager);
-	self.data_device_manager = null;
+	wl_proxy_drop(&self.data_device_manager);
 	self.clip_text.free();
 	self.drops.free();
 }
 
-// --- X11 ---------------------------------------------------------------------
+// ============================================================================
+// X11 CLIPBOARD selection
+// ============================================================================
+module c3w::x11 @feat(LINUX);
+import c3w, c3w::linux;
 
-alias FnXcbSetSelectionOwner = fn uint(Connection, uint owner, uint selection, uint time);
-alias FnXcbConvertSelection = fn uint(Connection, uint requestor, uint selection, uint target, uint property, uint time);
-alias FnXcbGetProperty = fn uint(Connection, char delete, uint window, uint property, uint type, uint offset, uint length);
-alias FnXcbGetPropertyReply = fn void*(Connection, uint cookie, void* err);
-alias FnXcbGetPropertyValue = fn void*(void* reply);
-alias FnXcbGetPropertyValueLength = fn int(void* reply);
-alias FnXcbGetFileDescriptor = fn int(Connection);
-alias FnXcbChangePropertyRaw = fn uint(Connection, char mode, uint window, uint property, uint type, char format, uint len, void* data);
-alias FnXcbSendEventRaw = fn uint(Connection, char propagate, uint destination, uint mask, void* event);
+const int X11_CLIPBOARD_WAIT_POLLS @local = 20;
 
-FnXcbSetSelectionOwner xcbSetSelectionOwner;
-FnXcbConvertSelection xcbConvertSelection;
-FnXcbGetProperty xcbGetProperty;
-FnXcbGetPropertyReply xcbGetPropertyReply;
-FnXcbGetPropertyValue xcbGetPropertyValue;
-FnXcbGetPropertyValueLength xcbGetPropertyValueLength;
-FnXcbGetFileDescriptor xcbGetFileDescriptor;
-FnXcbChangePropertyRaw xcbChangePropertyRaw;
-FnXcbSendEventRaw xcbSendEventRaw;
-
-const uint X_ATOM_ATOM = 4;
-const uint X_ATOM_STRING = 31;
-
-// xcb_selection_request_event_t
-struct SelectionRequestEvent
+struct SelectionClearEvent @local
 {
 	char response_type;
 	char pad0;
 	ushort sequence;
 	uint time;
-	uint owner;
-	uint requestor;
-	uint selection;
-	uint target;
-	uint property;
+	XcbWindow owner;
+	XcbAtom selection;
 }
 
-// xcb_selection_notify_event_t, padded to the 32 bytes send_event sends.
+struct SelectionRequestEvent @local
+{
+	char response_type;
+	char pad0;
+	ushort sequence;
+	uint time;
+	XcbWindow owner;
+	XcbWindow requestor;
+	XcbAtom selection;
+	XcbAtom target;
+	XcbAtom property;
+}
+
+// xcb_selection_notify_event_t (32 bytes on the wire).
 struct SelectionNotifyEvent
 {
 	char response_type;
 	char pad0;
 	ushort sequence;
 	uint time;
-	uint requestor;
-	uint selection;
-	uint target;
-	uint property;
+	XcbWindow requestor;
+	XcbAtom selection;
+	XcbAtom target;
+	XcbAtom property;
 	char[12] pad1;
 }
 
-fn bool x11_clipboard_load(X11Window* self) @private
+fn bool X11Window.ensure_clipboard_atoms(&self)
 {
-	if (xcbSetSelectionOwner == null)
-	{
-		xcbSetSelectionOwner = (FnXcbSetSelectionOwner)dlsym(_xcb_lib, "xcb_set_selection_owner");
-		xcbConvertSelection = (FnXcbConvertSelection)dlsym(_xcb_lib, "xcb_convert_selection");
-		xcbGetProperty = (FnXcbGetProperty)dlsym(_xcb_lib, "xcb_get_property");
-		xcbGetPropertyReply = (FnXcbGetPropertyReply)dlsym(_xcb_lib, "xcb_get_property_reply");
-		xcbGetPropertyValue = (FnXcbGetPropertyValue)dlsym(_xcb_lib, "xcb_get_property_value");
-		xcbGetPropertyValueLength = (FnXcbGetPropertyValueLength)dlsym(_xcb_lib, "xcb_get_property_value_length");
-		xcbGetFileDescriptor = (FnXcbGetFileDescriptor)dlsym(_xcb_lib, "xcb_get_file_descriptor");
-		xcbChangePropertyRaw = (FnXcbChangePropertyRaw)dlsym(_xcb_lib, "xcb_change_property");
-		xcbSendEventRaw = (FnXcbSendEventRaw)dlsym(_xcb_lib, "xcb_send_event");
-	}
-	if (xcbSetSelectionOwner == null || xcbConvertSelection == null || xcbGetProperty == null
-		|| xcbGetPropertyReply == null || xcbGetPropertyValue == null || xcbGetPropertyValueLength == null
-		|| xcbGetFileDescriptor == null || xcbChangePropertyRaw == null || xcbSendEventRaw == null) return false;
+	if (!self.connection) return false;
 	if (self.atom_clipboard == 0)
 	{
-		self.atom_clipboard = x11_intern_atom(self.connection, "CLIPBOARD");
-		self.atom_utf8 = x11_intern_atom(self.connection, "UTF8_STRING");
-		self.atom_targets = x11_intern_atom(self.connection, "TARGETS");
-		self.atom_clip_property = x11_intern_atom(self.connection, "_C3W_CLIPBOARD");
+		self.atom_clipboard     = intern_atom(self.connection, "CLIPBOARD");
+		self.atom_utf8          = intern_atom(self.connection, "UTF8_STRING");
+		self.atom_targets       = intern_atom(self.connection, "TARGETS");
+		self.atom_clip_property = intern_atom(self.connection, "_C3W_CLIPBOARD");
 	}
 	return self.atom_clipboard != 0;
 }
 
-fn void x11_set_clipboard(X11Window* self, String text)
+fn void X11Window.set_clipboard(&self, String text) @dynamic
 {
-	if (!x11_clipboard_load(self)) return;
+	if (!self.ensure_clipboard_atoms()) return;
 	self.clip_text.clear();
 	self.clip_text.append(text);
 	self.clip_owned = true;
-	xcbSetSelectionOwner(self.connection, (uint)(uptr)self.window, self.atom_clipboard, 0);
-	xcbFlush(self.connection);
+	xcb.xcb_set_selection_owner(self.connection, self.window, self.atom_clipboard, 0);
+	xcb.xcb_flush(self.connection);
 }
 
-fn String x11_get_clipboard(X11Window* self, Allocator alloc)
+fn String X11Window.clipboard(&self, Allocator allocator) @dynamic
 {
-	if (!x11_clipboard_load(self)) return "".copy(alloc);
-	if (self.clip_owned) return self.clip_text.str_view().copy(alloc);
-
-	uint window = (uint)(uptr)self.window;
-	foreach (target : (uint[2]){ self.atom_utf8, X_ATOM_STRING })
+	if (!self.ensure_clipboard_atoms()) return {};
+	if (self.clip_owned)
 	{
-		xcbConvertSelection(self.connection, window, self.atom_clipboard, target, self.atom_clip_property, 0);
-		xcbFlush(self.connection);
-		uint property = 0;
-		if (!x11_await_selection(self, &property)) return "".copy(alloc);
+		String view = self.clip_text.str_view();
+		return view.len > 0 ? view.copy(allocator) : {};
+	}
+
+	XcbAtom[2] targets = { self.atom_utf8, (XcbAtom)XcbAtomId.STRING };
+	foreach (target : targets)
+	{
+		if (target == 0) continue;
+		xcb.xcb_convert_selection(self.connection, self.window, self.atom_clipboard, target, self.atom_clip_property, 0);
+		xcb.xcb_flush(self.connection);
+
+		XcbAtom property = 0;
+		if (!self.await_selection(&property)) return {};
 		if (property == 0) continue;
 
-		// Deleted as it is read, which is what tells an INCR sender to go on;
-		// INCR itself (a clipboard of more than a few hundred KB) is not read.
-		void* reply = xcbGetPropertyReply(self.connection,
-			xcbGetProperty(self.connection, 1, window, property, 0, 0, 1 << 24), null);
-		if (reply == null) return "".copy(alloc);
-		int len = xcbGetPropertyValueLength(reply);
-		char* value = xcbGetPropertyValue(reply);
-		String result = len > 0 ? ((String)value[:len]).copy(alloc) : "".copy(alloc);
-		free(reply);
-		return result;
+		void* reply = xcb.xcb_get_property_reply(
+			self.connection,
+			xcb.xcb_get_property(self.connection, 1, self.window, property, 0, 0, 1 << 24),
+			null
+		);
+		if (!reply) return {};
+		defer free(reply);
+
+		CInt len = xcb.xcb_get_property_value_length(reply);
+		if (len <= 0) return {};
+		char* value = (char*)xcb.xcb_get_property_value(reply);
+		return ((String)value[:len]).copy(allocator);
 	}
-	return "".copy(alloc);
+	return {};
 }
 
-<*
- Read events until the SelectionNotify for our request, keeping the rest for
- the next poll. False when the owner never answered.
-*>
-fn bool x11_await_selection(X11Window* self, uint* property) @private
+fn bool X11Window.await_selection(&self, XcbAtom* property)
 {
-	int fd = xcbGetFileDescriptor(self.connection);
-	for (int waited = 0; waited < CLIPBOARD_WAIT_POLLS;)
+	CInt fd = xcb.xcb_get_file_descriptor(self.connection);
+	for (int waited = 0; waited < X11_CLIPBOARD_WAIT_POLLS;)
 	{
-		KeyPressEvent* event = xcbPollEvent(self.connection);
-		if (event == null)
+		GenericEvent* event = xcb.xcb_poll_for_event(self.connection);
+		if (!event)
 		{
-			PollFd[1] watch = { { .fd = fd, .events = POLLIN, .revents = 0 } };
-			if (poll(&watch[0], 1, 50) <= 0) waited++;
+			PollFd watch = { .fd = fd, .events = PollEvent.IN };
+			if (linux::poll(&watch, 1, 50) <= 0) waited++;
 			continue;
 		}
-		uint type = (uint)event.type & 0x7f;
-		if (type == 31 && ((SelectionNotifyEvent*)event).requestor == (uint)(uptr)self.window)
+		XcbEventType type = (XcbEventType)(event.response_type & 0x7f);
+		if (type == SELECTION_NOTIFY && ((SelectionNotifyEvent*)event).requestor == self.window)
 		{
 			*property = ((SelectionNotifyEvent*)event).property;
 			free(event);
 			return true;
 		}
-		if (type == 29 || type == 30 || self.stash_count >= self.stash.len)
+		if (type == SELECTION_CLEAR || type == SELECTION_REQUEST || self.stash_count >= self.stash.len)
 		{
-			x11_handleEvent(self, event);
+			self.handle_event(null, event);
 			free(event);
 			continue;
 		}
@@ -427,69 +368,59 @@ fn bool x11_await_selection(X11Window* self, uint* property) @private
 	return false;
 }
 
-<*
- Events `x11_await_selection` set aside, handled at the start of the next poll
- in the order they came.
-*>
-fn void x11_drain_stash(X11Window* self)
+fn void X11Window.drain_stash(&self, InputState* input)
 {
-	for (int i = 0; i < self.stash_count; i++)
+	for (sz i = 0; i < self.stash_count; i++)
 	{
-		x11_handleEvent(self, self.stash[i]);
+		self.handle_event(input, self.stash[i]);
 		free(self.stash[i]);
 	}
 	self.stash_count = 0;
 }
 
-// xcb_selection_clear_event_t
-struct SelectionClearEvent
-{
-	char response_type;
-	char pad0;
-	ushort sequence;
-	uint time;
-	uint owner;
-	uint selection;
-}
-
-// Someone else took the clipboard.
-fn void x11_selection_clear(X11Window* self, KeyPressEvent* event)
+fn void X11Window.handle_selection_clear(&self, GenericEvent* event)
 {
 	if (((SelectionClearEvent*)event).selection == self.atom_clipboard) self.clip_owned = false;
 }
 
-// Another client asks for the clipboard we hold: write the answer onto its
-// window and tell it where.
-fn void x11_selection_request(X11Window* self, KeyPressEvent* event)
+fn void X11Window.handle_selection_request(&self, GenericEvent* event)
 {
-	SelectionRequestEvent* request = (SelectionRequestEvent*)event;
-	uint property = request.property != 0 ? request.property : request.target;
+	SelectionRequestEvent* req = (SelectionRequestEvent*)event;
+	XcbAtom property = req.property != 0 ? req.property : req.target;
 	String text = self.clip_text.str_view();
-	if (!self.clip_owned || request.selection != self.atom_clipboard)
+
+	if (!self.clip_owned || req.selection != self.atom_clipboard)
 	{
 		property = 0;
 	}
-	else if (request.target == self.atom_targets)
+	else if (req.target == self.atom_targets)
 	{
-		uint[3] targets = { self.atom_targets, self.atom_utf8, X_ATOM_STRING };
-		xcbChangePropertyRaw(self.connection, 0, request.requestor, property, X_ATOM_ATOM, 32, 3, &targets[0]);
+		XcbAtom[3] supported = { self.atom_targets, self.atom_utf8, (XcbAtom)XcbAtomId.STRING };
+		xcb.xcb_change_property(
+			self.connection, XcbPropMode.REPLACE, req.requestor,
+			property, XcbAtomId.ATOM, 32, supported.len, &supported[0]
+		);
 	}
-	else if (request.target == self.atom_utf8 || request.target == X_ATOM_STRING)
+	else if (req.target == self.atom_utf8 || req.target == (XcbAtom)XcbAtomId.STRING)
 	{
-		xcbChangePropertyRaw(self.connection, 0, request.requestor, property, request.target, 8, (uint)text.len, text.ptr);
+		xcb.xcb_change_property(
+			self.connection, XcbPropMode.REPLACE, req.requestor,
+			property, req.target, 8, (uint)text.len, text.ptr
+		);
 	}
 	else
 	{
 		property = 0;
 	}
+
 	SelectionNotifyEvent notify = {
-		.response_type = 31,
-		.time = request.time,
-		.requestor = request.requestor,
-		.selection = request.selection,
-		.target = request.target,
+		.response_type = XcbEventType.SELECTION_NOTIFY,
+		.time = req.time,
+		.requestor = req.requestor,
+		.selection = req.selection,
+		.target = req.target,
 		.property = property,
 	};
-	xcbSendEventRaw(self.connection, 0, request.requestor, 0, &notify);
-	xcbFlush(self.connection);
+	xcb.xcb_send_event(self.connection, 0, req.requestor, 0, &notify);
+	xcb.xcb_flush(self.connection);
 }

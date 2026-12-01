@@ -1,111 +1,220 @@
-module c3w @feat(LINUX);
+<*
+ Runtime-loaded libxkbcommon / libxkbcommon-x11 bindings for layout-aware text input.
 
-// libxkbcommon bindings, loaded via dlopen (libxkbcommon.so.0 and, for X11,
-// libxkbcommon-x11.so.0 — the runtime SONAMEs, present on any desktop; no -dev
-// package needed). These turn key events into typed text with full keyboard
-// layout, dead-key and modifier awareness. When the library or a keymap is
-// unavailable the backends fall back to the US-QWERTY table in linux/main.c3.
+ Loaded via dlopen so no -dev packages are needed at build time. When unavailable,
+ backends fall back to linux::scancode_to_text().
+*>
+module c3w::xkb @feat(LINUX);
+import c3w, libc, std::os, std::os::posix;
 
 alias XkbContext = void*;
 alias XkbKeymap = void*;
 alias XkbState = void*;
 
-const uint XKB_KEYMAP_FORMAT_TEXT_V1 = 1;
-const uint XKB_KEY_UP                = 0;
-const uint XKB_KEY_DOWN              = 1;
+constset XkbKeyDirection : inline uint
+{
+	UP   = 0,
+	DOWN = 1,
+}
 
-// libxkbcommon
+const uint KEYMAP_FORMAT_TEXT_V1 @local = 1;
+
 alias FnXkbContextNew = fn XkbContext(uint flags);
 alias FnXkbContextUnref = fn void(XkbContext);
 alias FnXkbKeymapNewFromString = fn XkbKeymap(XkbContext, char* str, uint format, uint flags);
 alias FnXkbKeymapUnref = fn void(XkbKeymap);
 alias FnXkbStateNew = fn XkbState(XkbKeymap);
 alias FnXkbStateUnref = fn void(XkbState);
-alias FnXkbStateKeyGetUtf8 = fn int(XkbState, uint key, char* buffer, usz size);
+alias FnXkbStateKeyGetUtf8 = fn CInt(XkbState, uint key, char* buffer, usz size);
 alias FnXkbStateUpdateKey = fn uint(XkbState, uint key, uint direction);
 alias FnXkbStateUpdateMask = fn uint(XkbState, uint dep, uint lat, uint lock, uint dep_layout, uint lat_layout, uint lock_layout);
 
-// libxkbcommon-x11
-alias FnXkbX11SetupExtension = fn int(void* conn, ushort maj, ushort min, uint flags, ushort* maj_out, ushort* min_out, char* base_event, char* base_error);
-alias FnXkbX11GetCoreKbdDevice = fn int(void* conn);
-alias FnXkbX11KeymapNewFromDevice = fn XkbKeymap(XkbContext, void* conn, int device, uint flags);
-alias FnXkbX11StateNewFromDevice = fn XkbState(XkbKeymap, void* conn, int device);
+alias FnXkbX11SetupExtension = fn CInt(void* conn, ushort maj, ushort min, uint flags, ushort* maj_out, ushort* min_out, char* base_event, char* base_error);
+alias FnXkbX11GetCoreKbdDevice = fn CInt(void* conn);
+alias FnXkbX11KeymapNewFromDevice = fn XkbKeymap(XkbContext, void* conn, CInt device, uint flags);
+alias FnXkbX11StateNewFromDevice = fn XkbState(XkbKeymap, void* conn, CInt device);
 
-FnXkbContextNew xkb_context_new;
-FnXkbContextUnref xkb_context_unref;
-FnXkbKeymapNewFromString xkb_keymap_new_from_string;
-FnXkbKeymapUnref xkb_keymap_unref;
-FnXkbStateNew xkb_state_new;
-FnXkbStateUnref xkb_state_unref;
-FnXkbStateKeyGetUtf8 xkb_state_key_get_utf8;
-FnXkbStateUpdateKey xkb_state_update_key;
-FnXkbStateUpdateMask xkb_state_update_mask;
-
-FnXkbX11SetupExtension xkb_x11_setup_xkb_extension;
-FnXkbX11GetCoreKbdDevice xkb_x11_get_core_keyboard_device_id;
-FnXkbX11KeymapNewFromDevice xkb_x11_keymap_new_from_device;
-FnXkbX11StateNewFromDevice xkb_x11_state_new_from_device;
-
-void* _xkb_lib;
-void* _xkb_x11_lib;
-
-// Load the core library. Returns false (falling the caller back to the ASCII
-// table) if it isn't present or a symbol is missing.
-fn bool xkb_load()
+struct XkbApi @local
 {
-	if (_xkb_lib) return true;
-
-	_xkb_lib = dlopen("libxkbcommon.so.0", RTLD_LAZY);
-	if (!_xkb_lib) return false;
-
-	xkb_context_new = (FnXkbContextNew)dlsym(_xkb_lib, "xkb_context_new");
-	xkb_context_unref = (FnXkbContextUnref)dlsym(_xkb_lib, "xkb_context_unref");
-	xkb_keymap_new_from_string = (FnXkbKeymapNewFromString)dlsym(_xkb_lib, "xkb_keymap_new_from_string");
-	xkb_keymap_unref = (FnXkbKeymapUnref)dlsym(_xkb_lib, "xkb_keymap_unref");
-	xkb_state_new = (FnXkbStateNew)dlsym(_xkb_lib, "xkb_state_new");
-	xkb_state_unref = (FnXkbStateUnref)dlsym(_xkb_lib, "xkb_state_unref");
-	xkb_state_key_get_utf8 = (FnXkbStateKeyGetUtf8)dlsym(_xkb_lib, "xkb_state_key_get_utf8");
-	xkb_state_update_key = (FnXkbStateUpdateKey)dlsym(_xkb_lib, "xkb_state_update_key");
-	xkb_state_update_mask = (FnXkbStateUpdateMask)dlsym(_xkb_lib, "xkb_state_update_mask");
-
-	return xkb_context_new != null && xkb_keymap_new_from_string != null && xkb_state_key_get_utf8 != null;
+	FnXkbContextNew xkb_context_new;
+	FnXkbContextUnref xkb_context_unref;
+	FnXkbKeymapNewFromString xkb_keymap_new_from_string;
+	FnXkbKeymapUnref xkb_keymap_unref;
+	FnXkbStateNew xkb_state_new;
+	FnXkbStateUnref xkb_state_unref;
+	FnXkbStateKeyGetUtf8 xkb_state_key_get_utf8;
+	FnXkbStateUpdateKey xkb_state_update_key;
+	FnXkbStateUpdateMask xkb_state_update_mask;
 }
 
-// Load the X11 helper (in addition to the core library).
-fn bool xkb_x11_load()
+struct XkbX11Api @local
 {
-	if (!xkb_load()) return false;
-	if (_xkb_x11_lib) return true;
-
-	_xkb_x11_lib = dlopen("libxkbcommon-x11.so.0", RTLD_LAZY);
-	if (!_xkb_x11_lib) return false;
-
-	xkb_x11_setup_xkb_extension = (FnXkbX11SetupExtension)dlsym(_xkb_x11_lib, "xkb_x11_setup_xkb_extension");
-	xkb_x11_get_core_keyboard_device_id = (FnXkbX11GetCoreKbdDevice)dlsym(_xkb_x11_lib, "xkb_x11_get_core_keyboard_device_id");
-	xkb_x11_keymap_new_from_device = (FnXkbX11KeymapNewFromDevice)dlsym(_xkb_x11_lib, "xkb_x11_keymap_new_from_device");
-	xkb_x11_state_new_from_device = (FnXkbX11StateNewFromDevice)dlsym(_xkb_x11_lib, "xkb_x11_state_new_from_device");
-
-	return xkb_x11_keymap_new_from_device != null && xkb_x11_state_new_from_device != null;
+	FnXkbX11SetupExtension xkb_x11_setup_xkb_extension;
+	FnXkbX11GetCoreKbdDevice xkb_x11_get_core_keyboard_device_id;
+	FnXkbX11KeymapNewFromDevice xkb_x11_keymap_new_from_device;
+	FnXkbX11StateNewFromDevice xkb_x11_state_new_from_device;
 }
 
-// Decode one key into text and append it. `scancode` is the X11 keycode
-// (evdev + 8). Lone control characters (Tab, Return, Escape, Backspace, Delete)
-// are skipped — get_text carries printable typed text only, matching the darwin
-// backend. Modifier state must already be current (see the update_mask /
-// update_key calls in the backends).
-fn void xkb_append_text(XkbState state, uint scancode, DString* text)
+XkbApi api @local;
+XkbX11Api x11_api @local;
+DylibHandle xkb_lib @local;
+DylibHandle xkb_x11_lib @local;
+
+fn bool load_core() @local
 {
+	if (xkb_lib) return true;
+
+	DylibHandle lib = os::dlopen("libxkbcommon.so.0");
+	if (!lib) return false;
+	if (!c3w::load_symbols(&api, lib))
+	{
+		lib.close();
+		return false;
+	}
+	xkb_lib = lib;
+	return true;
+}
+
+fn bool load_x11() @local
+{
+	if (!load_core()) return false;
+	if (xkb_x11_lib) return true;
+
+	DylibHandle lib = os::dlopen("libxkbcommon-x11.so.0");
+	if (!lib) return false;
+	if (!c3w::load_symbols(&x11_api, lib))
+	{
+		lib.close();
+		return false;
+	}
+	xkb_x11_lib = lib;
+	return true;
+}
+
+<* Per-window libxkbcommon state. Safe to leave zero-initialized when XKB is unavailable. *>
+struct XkbInput
+{
+	XkbContext context;
+	XkbKeymap keymap;
+	XkbState state;
+}
+
+<* True when a keymap and state are active for UTF-8 decoding. *>
+fn bool XkbInput.is_active(&self) => self.state != null;
+
+<*
+ Initialize keymap and state from an XCB connection's core keyboard.
+
+ Leaves the instance inactive if libxkbcommon-x11 is missing or setup fails.
+
+ @param [&in] connection : "Open xcb_connection_t*"
+*>
+fn void XkbInput.init_x11(&self, void* connection)
+{
+	if (!load_x11()) return;
+
+	ushort major_out;
+	ushort minor_out;
+	char base_event;
+	char base_error;
+	if (x11_api.xkb_x11_setup_xkb_extension(connection, 1, 0, 0, &major_out, &minor_out, &base_event, &base_error) == 0) return;
+
+	CInt device = x11_api.xkb_x11_get_core_keyboard_device_id(connection);
+	if (device == -1) return;
+
+	self.context = api.xkb_context_new(0);
+	if (!self.context) return;
+
+	self.keymap = x11_api.xkb_x11_keymap_new_from_device(self.context, connection, device, 0);
+	if (!self.keymap) return;
+
+	self.state = x11_api.xkb_x11_state_new_from_device(self.keymap, connection, device);
+}
+
+<*
+ Re-read X11 keyboard state from the server after regaining focus.
+
+ @param [&in] connection : "Open xcb_connection_t*"
+*>
+fn void XkbInput.resync_x11(&self, void* connection)
+{
+	if (!self.state || !self.keymap) return;
+	CInt device = x11_api.xkb_x11_get_core_keyboard_device_id(connection);
+	if (device == -1) return;
+	XkbState fresh = x11_api.xkb_x11_state_new_from_device(self.keymap, connection, device);
+	if (!fresh) return;
+	api.xkb_state_unref(self.state);
+	self.state = fresh;
+}
+
+<*
+ Load or replace the active keymap from a Wayland wl_keyboard.keymap file descriptor.
+
+ Always closes fd.
+
+ @param format : "Wayland keymap format"
+ @param fd : "Shared-memory file descriptor from compositor"
+ @param size : "Byte size of the keymap mapping"
+*>
+fn void XkbInput.load_keymap_fd(&self, uint format, CInt fd, uint size)
+{
+	defer libc::close(fd);
+	if (format != KEYMAP_FORMAT_TEXT_V1 || size == 0 || !load_core()) return;
+
+	void* mapped = posix::mmap(null, (usz)size, posix::PROT_READ, posix::MAP_PRIVATE, fd, 0);
+	if (mapped == posix::MAP_FAILED) return;
+	defer posix::munmap(mapped, (usz)size);
+
+	if (!self.context) self.context = api.xkb_context_new(0);
+	if (!self.context) return;
+
+	XkbKeymap keymap = api.xkb_keymap_new_from_string(self.context, (char*)mapped, KEYMAP_FORMAT_TEXT_V1, 0);
+	if (!keymap) return;
+
+	if (self.state) api.xkb_state_unref(self.state);
+	if (self.keymap) api.xkb_keymap_unref(self.keymap);
+	self.keymap = keymap;
+	self.state = api.xkb_state_new(keymap);
+}
+
+<* Update X11 modifier/latch state for one key transition. *>
+fn void XkbInput.update_key(&self, uint scancode, bool down)
+{
+	if (!self.state) return;
+	api.xkb_state_update_key(self.state, scancode, down ? XkbKeyDirection.DOWN : XkbKeyDirection.UP);
+}
+
+<* Apply compositor-authoritative Wayland modifier masks. *>
+fn void XkbInput.update_mask(&self, uint dep, uint lat, uint lock, uint group)
+{
+	if (!self.state) return;
+	api.xkb_state_update_mask(self.state, dep, lat, lock, 0, 0, group);
+}
+
+<*
+ Decode one key press into printable UTF-8 and append it to input.
+
+ Lone ASCII control characters (< 0x20 or 0x7F) are skipped so Window.text()
+ carries printable typed text only.
+
+ @param scancode : "X11 keycode (evdev + 8)"
+ @param [&inout] input : "Receives decoded UTF-8 bytes"
+*>
+fn void XkbInput.append_text(&self, uint scancode, InputState* input)
+{
+	if (!self.state) return;
 	char[64] buf;
-	int n = xkb_state_key_get_utf8(state, scancode, &buf[0], buf.len);
-	if (n <= 0 || n >= 64) return;
+	CInt n = api.xkb_state_key_get_utf8(self.state, scancode, &buf[0], buf.len);
+	if (n <= 0 || n >= buf.len) return;
 	if (n == 1 && (buf[0] < 0x20 || buf[0] == 0x7f)) return;
-	text.append_string((String)buf[:n]);
+	input.append_text((String)buf[:n]);
 }
 
-// Release a window's xkb objects (safe on nulls / when never initialised).
-fn void xkb_free(XkbContext context, XkbKeymap keymap, XkbState state)
+<* Release all held libxkbcommon objects. Safe on zeroed instances. *>
+fn void XkbInput.free(&self)
 {
-	if (state != null && xkb_state_unref != null) xkb_state_unref(state);
-	if (keymap != null && xkb_keymap_unref != null) xkb_keymap_unref(keymap);
-	if (context != null && xkb_context_unref != null) xkb_context_unref(context);
+	if (self.state) api.xkb_state_unref(self.state);
+	if (self.keymap) api.xkb_keymap_unref(self.keymap);
+	if (self.context) api.xkb_context_unref(self.context);
+	*self = {};
 }

@@ -2,10 +2,11 @@
 	"langrev": "1",
 	"warnings": ["no-unused"],
 	"authors": [],
-	"version": "0.1.2",
+	"version": "0.2.0",
 	"script-dir": "./",
 	"dependency-search-paths": ["./"],
-	"sources": ["darwin/**", "linux/**", "win32/**", "wasm/**", "main.c3"],
+	"sources": ["android/**", "darwin/**", "linux/**", "win32/**", "wasm/**", "main.c3"],
+	"test-sources": ["test/unit_test.c3"],
 	"linked-libraries": [],
 	"features": [],
 	"targets": {
@@ -31,7 +32,7 @@
 		},
 		"zip": {
 			"type": "prepare",
-			"exec": ["zip window.c3l ./*.c3 ./darwin/*.c3 ./linux/*.c3 ./win32/*.c3 ./manifest.json"]
+			"exec": ["zip window.c3l ./*.c3 ./android/*.c3 ./darwin/*.c3 ./linux/*.c3 ./win32/*.c3 ./wasm/*.c3 ./wasm/c3w.js ./manifest.json"]
 		}
 	},
 	"output": "./build"

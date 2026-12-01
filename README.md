@@ -1,18 +1,18 @@
-# Window.c3
+# Window.c3 (`c3w`)
 
-A cross-platform window management library for [C3](https://c3-lang.org/), designed for use with Vulkan graphics applications.
+A cross-platform window, input, clipboard, drag-and-drop, and Vulkan surface library for [C3](https://c3-lang.org/).
 
 ### Supported Platforms
 
-- Windows (Win32)
-- macOS (Cocoa)
-- Linux (Wayland, X11)
+- **Linux** (Wayland & X11, auto-detected at runtime via `dlopen`)
+- **macOS** (Cocoa / AppKit / Metal)
+- **Windows** (Win32)
+- **WebAssembly** (HTML5 canvas + `c3w.js`)
+- **Android** (no-op surface shim for NativeActivity / OpenXR builds)
 
 ## Installation
 
-1. Download the `window.c3l` file from releases
-2. Place it in your project's dependency directory
-3. Add it to your `project.json`:
+Add `window.c3l` to your project's `lib/` directory and reference `"c3w"` in `project.json`:
 
 ```json
 {
@@ -22,147 +22,61 @@ A cross-platform window management library for [C3](https://c3-lang.org/), desig
 
 ### Linux Display Server
 
-On Linux, the display server (Wayland or X11) is detected automatically at runtime. No feature flags are needed. The library loads `libwayland-client` and `libX11`/`libxcb` dynamically via `dlopen`, so neither development package is required at build time — only the runtime libraries that your system already has installed.
+On Linux, Wayland or X11 is detected automatically at runtime via `XDG_SESSION_TYPE` (with fallback probing). `libwayland-client`, `libX11`, `libxcb`, and `libxkbcommon` are loaded via `dlopen`, so no `-dev` packages are required at build time. Pass `-D X11` or `-D WAYLAND` to force a specific backend.
 
 ## Quick Start
 
 ```c3
 import c3w;
 
-fn void main(String[] args)
+fn void main()
 {
-    c3w::Window win = c3w::new(
-        params: {
-            .width = 900,
-            .height = 600,
-            .x = 0,
-            .y = 0
-        },
-        name: "My Window"
-    )!!;
-
+    c3w::Window win = c3w::new({ .width = 900, .height = 600 }, "My Window")!!;
     defer win.free();
 
-    bool running = true;
-    while (running) {
-        c3w::EventMap event_map = win.getEvent();
-
-        if (event_map.is_pressed(ESCAPE)) {
-            running = false;
-        }
+    while (!win.should_close())
+    {
+        c3w::KeyState keys = win.poll();
+        if (keys.is_pressed(ESCAPE)) break;
     }
 }
 ```
 
 ## API Reference
 
-### `c3w::new`
+### Lifecycle & Event Loop
 
-Creates a new window.
+- `fn Window? c3w::new(Params params, String name)` — Opens a window sized to `params.width` × `params.height` logical content units. Returns `FAILED_OPENING_WINDOW` on failure.
+- `fn void Window.free(&self)` — Unlocks the pointer (if locked) and releases all window and input resources.
+- `fn KeyState Window.poll(&self, bool wait = false)` — Drains pending OS events and returns a snapshot of currently held keys and mouse buttons. Pass `wait: true` to block at ~0% CPU until an event or `wake()` arrives.
+- `fn void Window.wake(&self)` — Thread-safe wakeup for a parked `poll(wait: true)`.
+- `fn bool Window.should_close(&self)` — True once the user or display server requested closing the window.
 
-```c3
-fn Window? new(Params params, String name)
-```
+### Keyboard, Mouse & Text Input
 
-- `params` - Window position and size (`x`, `y`, `width`, `height`)
-- `name` - Window title
+- `fn KeyState Window.keys(&self)` — Current latched `KeyState` (a 16-byte allocation-free `EnumSet {EventKey}` bitset). Supports `is_pressed(key)`, `set(key, down)`, and `.@each(; key)`.
+- `fn Event[] Window.events(&self)` — Borrowed slice of ordered `KEY_PRESSED`, `KEY_RELEASED`, `MOUSE_PRESSED`, and `MOUSE_RELEASED` transitions drained during the last `poll()`.
+- `fn float[<2>] Window.mouse_pos(&self)` — Window-relative pointer coordinates in logical units, bottom-left origin (`+y` up).
+- `fn float[<2>] Window.mouse_delta(&self)` — Pointer movement over the last `poll()` in logical units (`+x` right, `+y` up).
+- `fn void Window.set_pointer_lock(&self, bool locked)` / `fn bool Window.pointer_locked(&self)` — Hides the cursor and switches `mouse_delta()` to unbounded relative movement.
+- `fn float Window.scroll(&self)` / `fn float Window.scroll_x(&self)` / `fn bool Window.scroll_precise(&self)` — Accumulated scroll deltas (`+` = up / right) and continuous/trackpad flag for the last `poll()`.
+- `fn String Window.text(&self)` — Borrowed UTF-8 printable text typed during the last `poll()`.
 
-Returns a `Window` or the fault `FAILED_OPENING_WINDOW`.
+### Window State, Cursor, Clipboard, Drops & Vulkan
 
-### `Window.getEvent`
-
-Polls for window events and returns the current input state.
-
-```c3
-fn EventMap Window.getEvent(&self)
-```
-
-Returns an `EventMap` (a hashmap of pressed keys/buttons). Use `is_pressed()` to query it.
-
-### `Window.getMousePos`
-
-Returns the current mouse position relative to the window.
-
-```c3
-fn float[<2>] Window.getMousePos(self)
-```
-
-### `Window.set_size`
-
-Resizes the window, in the same units `c3w::new` took — the drawable/content
-size, not the outer frame, so macOS and Win32 add their chrome back for you.
-
-```c3
-fn void Window.set_size(&self, int width, int height)
-```
-
-The size that arrives is a request, not a result, and nothing is recorded on the
-`Window`. Read the size back the way you already do — off the surface, or from
-the resize event — because every platform is entitled to answer with a different
-one:
-
-| Platform | What happens |
-|---|---|
-| macOS | `setFrame:display:`, keeping the top edge in place |
-| Win32 | `SetWindowPos`, client size converted to window size |
-| X11 | `xcb_configure_window`; the window manager may adjust it |
-| Wayland | `set_max_size` + `set_min_size`, then the compositor answers with a configure |
-| wasm | the canvas is resized directly |
-
-### `Window.set_minimized`
-
-Minimizes the window, or restores it.
-
-```c3
-fn void Window.set_minimized(&self, bool minimized)
-```
-
-**Restoring does not work on Wayland**, and that is the protocol rather than an
-omission: xdg-shell has `xdg_toplevel.set_minimized` and no counterpart, because
-a client that could un-minimize itself could jump in front of whatever the user
-was doing. Passing `false` there is a no-op. It is also a no-op on wasm, where a
-page cannot minimize the browser running it.
-
-### `Window.free`
-
-Releases window resources. Call when done with the window.
-
-```c3
-fn void Window.free(&self)
-```
-
-### `EventMap.is_pressed`
-
-Checks if a key or mouse button is currently pressed.
-
-```c3
-fn bool EventMap.is_pressed(self, EventKey key)
-```
-
-### Event Types
-
-The `EventType` enum indicates what kind of event occurred:
-
-| Event | Description |
-|---|---|
-| `KEY_PRESSED` | A keyboard key was pressed |
-| `KEY_RELEASED` | A keyboard key was released |
-| `MOUSE_PRESSED` | A mouse button was pressed |
-| `MOUSE_RELEASED` | A mouse button was released |
-| `MOUSE_MOTION` | The mouse moved |
-| `WINDOW_REFRESH` | The window needs redrawing |
-| `QUIT` | The window was closed |
-
-### Event Keys
-
-The `EventKey` enum covers keyboard keys and mouse buttons:
-
-- **Letters:** `A` - `Z`
-- **Numbers:** `KEY_0` - `KEY_9`
-- **Function keys:** `F1` - `F20`
-- **Arrows:** `LEFT_ARROW`, `RIGHT_ARROW`, `UP_ARROW`, `DOWN_ARROW`
-- **Modifiers:** `LEFT_SHIFT`, `RIGHT_SHIFT`, `LEFT_CTRL`, `RIGHT_CTRL`, `LEFT_ALT`, `RIGHT_ALT`, `LEFT_SUPER`, `RIGHT_SUPER`
-- **Special:** `ESCAPE`, `RETURN`, `SPACE`, `TAB`, `BACKSPACE`, `DELETE`, `INSERT`, `CAPS_LOCK`
-- **Navigation:** `HOME`, `END`, `PAGE_UP`, `PAGE_DOWN`
-- **Mouse:** `LEFT_MOUSE`, `RIGHT_MOUSE`, `MIDDLE_MOUSE`, `MOUSE_SCROLL_UP`, `MOUSE_SCROLL_DOWN`
-
+- `fn float Window.scale(&self)` — Framebuffer pixels per logical unit (e.g. `2.0` on HiDPI / Retina).
+- `fn void Window.set_size(&self, int width, int height)` — Requests a new logical content size:
+  - **macOS:** `setFrame:display:`, preserving the top edge
+  - **Win32:** `SetWindowPos`, adding window chrome back to the scaled client size
+  - **X11:** `xcb_configure_window`
+  - **Wayland:** `xdg_surface.set_window_geometry` + `wp_viewport.set_destination` + `wl_surface.commit`
+  - **WASM:** resizes the HTML5 canvas directly
+- `fn void Window.set_title(&self, String title)` — Updates the window title (UTF-8).
+- `fn bool Window.fullscreen(&self)` / `fn void Window.set_fullscreen(&self, bool on)` — Queries or toggles fullscreen.
+- `fn void Window.maximize(&self)` — Maximizes the window with normal chrome kept.
+- `fn void Window.set_minimized(&self, bool minimized)` — Minimizes or restores the window (`minimized: false` is a no-op on Wayland per `xdg-shell` and on WASM).
+- `fn void Window.set_cursor(&self, CursorShape shape)` — Sets the cursor shape (`ARROW`, `POINTING_HAND`, `IBEAM`, `CROSSHAIR`, `OPEN_HAND`, `CLOSED_HAND`, `RESIZE_H`, `RESIZE_V`).
+- `fn void Window.set_clipboard(&self, String text)` / `fn String Window.clipboard(&self, Allocator allocator)` — System clipboard on Wayland/X11, in-process fallback elsewhere. Caller frees non-empty returned strings with `String.free(allocator)`.
+- `fn String Window.take_drops(&self, Allocator allocator)` — Returns newline-separated local paths dropped onto the window (Wayland, X11, macOS, and Windows), clearing the pending queue.
+- `fn VkSurface? Window.create_vk_surface(&self, void* vk_instance, VkGetInstanceProcAddrFn get_instance_proc_addr = null)` — Creates a `VkSurfaceKHR`, using `get_instance_proc_addr` when statically linked or dynamically loading the system Vulkan loader otherwise. Returns `SURFACE_CREATION_FAILED` on failure.
+- `fn BackendType Window.backend(&self)` *(Linux only)* — Returns `WAYLAND`, `X11`, or `NONE`.

@@ -1,279 +1,224 @@
-module c3w @feat(LINUX);
+<*
+ Linux file drag-and-drop: shared text/uri-list parser, Wayland (wl_data_device),
+ and X11 (XDND v5).
+*>
+module c3w::linux @feat(LINUX);
+import std::net::url;
 
 <*
- Files dropped on the window, from a file manager or a browser's download bar.
+ Extract local file paths from an RFC 2483 text/uri-list payload, one per line.
 
- `take_drops` answers with the local paths dropped since it was last asked, one
- per line, and forgets them: a drop is an event, and one that nobody took by the
- next ask is still waiting rather than lost. Only `file://` URIs are kept; a
- dragged link or a remote file has no path to give.
+ Only `file://` URIs with an empty or `localhost` authority are kept.
 
- While a drag is over the window the cursor follows it (`getMousePos`), so what
- is under the cursor when the paths arrive is where they were dropped.
-
- **Wayland**: `wl_data_device`, the same device the clipboard reads through. The
- drag's offer is accepted as `text/uri-list` with the copy action; without an
- action the compositor treats the drop as refused and never sends it.
-
- **X11**: XDND v5 via `XdndAware` and `XdndSelection`. `XdndEnter` checks for
- `text/uri-list` (inline or in `XdndTypeList`), `XdndPosition` replies with
- `XdndStatus` accepting copy, and `XdndDrop` converts `XdndSelection` into a
- property whose `SelectionNotify` feeds `uri_list_paths` and sends `XdndFinished`.
+ @param [in] list : "Raw text/uri-list bytes (CRLF or LF)"
+ @param [&inout] out : "Receives percent-decoded local paths, newline-terminated"
 *>
-fn String Window.take_drops(&self, Allocator alloc)
+fn void uri_list_paths(String list, DString* out) => @pool()
 {
-	switch (self.src.backend)
+	foreach (raw_line : list.tsplit("\n"))
 	{
-		case WAYLAND:
-			WaylandWindow* wl = (WaylandWindow*)self.src.backend_data;
-			String paths = wl.drops.str_view().copy(alloc);
-			wl.drops.clear();
-			return paths;
-		case X11:
-			X11Window* x11 = (X11Window*)self.src.backend_data;
-			String paths = x11.drops.str_view().copy(alloc);
-			x11.drops.clear();
-			return paths;
-		default:
-			return "".copy(alloc);
-	}
-}
+		String line = raw_line.trim_right(" \r");
+		if (line.len < 8 || line[0] == '#' || !line.starts_with("file://")) continue;
 
-const ZString MIME_URI_LIST = "text/uri-list";
-const uint DND_ACTION_COPY = 1;
-
-<*
- Say whether the drag that just entered can be dropped here: yes for a list of
- files, no for anything else.
-*>
-fn void wayland_drop_enter(WaylandWindow* self, uint serial)
-{
-	ClipOffer* offer = self.dnd_offer;
-	if (offer == null) return;
-	uint version = proxy_get_version(offer.proxy);
-	// wl_data_offer.accept(serial, mime), opcode 0: a null type refuses.
-	proxy_marshal_flags(offer.proxy, 0, null, version, 0, serial, offer.uri_list ? (char*)MIME_URI_LIST : null);
-	if (version >= 3)
-	{
-		// wl_data_offer.set_actions(actions, preferred), opcode 4.
-		uint action = offer.uri_list ? DND_ACTION_COPY : 0;
-		proxy_marshal_flags(offer.proxy, 4, null, version, 0, action, action);
-	}
-	display_flush(self.display);
-}
-
-<*
- Read the dropped list and keep its local paths. Waits for the source to write
- it, up to about a second, the same as a paste.
-*>
-fn void wayland_drop_receive(WaylandWindow* self, ClipOffer* offer)
-{
-	if (offer == null || !offer.uri_list) return;
-	int[2] fds = { -1, -1 };
-	if (pipe2(&fds[0], O_CLOEXEC) != 0) return;
-	uint version = proxy_get_version(offer.proxy);
-	// wl_data_offer.receive(mime, fd), opcode 1.
-	proxy_marshal_flags(offer.proxy, 1, null, version, 0, (char*)MIME_URI_LIST, fds[1]);
-	display_flush(self.display);
-	close_fd(fds[1]);
-
-	@pool()
-	{
-		DString list = dstring::new(tmem);
-		char[4096] chunk;
-		for (int waited = 0; waited < CLIPBOARD_WAIT_POLLS;)
-		{
-			PollFd[1] watch = { { .fd = fds[0], .events = POLLIN, .revents = 0 } };
-			if (poll(&watch[0], 1, 50) <= 0)
-			{
-				waited++;
-				continue;
-			}
-			sz got = read_fd(fds[0], &chunk[0], chunk.len);
-			if (got <= 0) break;
-			list.append(chunk[:got]);
-		}
-		close_fd(fds[0]);
-		uri_list_paths(list.str_view(), &self.drops);
-	};
-
-	// wl_data_offer.finish, opcode 3: the drop is done with, so the source
-	// may let go of its data.
-	if (version >= 3) proxy_marshal_flags(offer.proxy, 3, null, version, 0);
-	display_flush(self.display);
-}
-
-<*
- The local paths in a `text/uri-list`, appended to `out` a line each. Lines are
- CRLF by the RFC and LF by some senders; `#` lines are comments.
-*>
-fn void uri_list_paths(String list, DString* out)
-{
-	usz at = 0;
-	while (at < list.len)
-	{
-		usz end = at;
-		while (end < list.len && list[end] != '\n') end++;
-		String line = list[at:end - at];
-		at = end + 1;
-		while (line.len > 0 && (line[^1] == '\r' || line[^1] == ' ')) line = line[:line.len - 1];
-		if (line.len < 8 || line[0] == '#') continue;
-		if (line[:7] != "file://") continue;
-		// file://host/path: the host is empty or localhost, and the path is
-		// what follows it.
 		String rest = line[7..];
-		usz slash = 0;
-		while (slash < rest.len && rest[slash] != '/') slash++;
-		if (slash == rest.len) continue;
-		percent_decode(rest[slash..], out);
+		sz slash = rest.index_of_char('/') ?? -1;
+		if (slash < 0) continue;
+
+		String host = rest[:slash];
+		if (host.len > 0 && host != "localhost") continue;
+
+		String raw_path = rest[slash..];
+		String decoded = url::tdecode(raw_path, PATH) ?? raw_path;
+		out.append(decoded);
 		out.append_char('\n');
 	}
 }
 
-fn void percent_decode(String text, DString* out) @private
+// ============================================================================
+// Wayland drag-and-drop (wl_data_device text/uri-list)
+// ============================================================================
+module c3w::wayland @feat(LINUX);
+import c3w::linux;
+
+const ZString MIME_URI_LIST @local = "text/uri-list";
+const uint DND_ACTION_COPY @local  = 1;
+
+fn String WaylandWindow.take_drops(&self, Allocator allocator) @dynamic
 {
-	for (usz i = 0; i < text.len; i++)
+	String view = self.drops.str_view();
+	if (view.len == 0) return {};
+	String copy = view.copy(allocator);
+	self.drops.clear();
+	return copy;
+}
+
+fn void WaylandWindow.drop_enter(&self, uint serial)
+{
+	ClipOffer* offer = self.dnd_offer;
+	if (!offer) return;
+	uint version = wl.wl_proxy_get_version(offer.proxy);
+	(void)wl_call(offer.proxy, DataOfferOp.ACCEPT, null, serial, offer.uri_list ? (char*)MIME_URI_LIST : null);
+	if (version >= 3)
 	{
-		char c = text[i];
-		if (c == '%' && i + 2 < text.len)
-		{
-			int hi = hex_value(text[i + 1]);
-			int lo = hex_value(text[i + 2]);
-			if (hi >= 0 && lo >= 0)
-			{
-				out.append_char((char)(hi * 16 + lo));
-				i += 2;
-				continue;
-			}
-		}
-		out.append_char(c);
+		uint action = offer.uri_list ? DND_ACTION_COPY : 0;
+		(void)wl_call(offer.proxy, DataOfferOp.SET_ACTIONS, null, action, action);
 	}
+	wl.wl_display_flush(self.display);
 }
 
-fn int hex_value(char c) @private
+fn void WaylandWindow.drop_receive(&self, ClipOffer* offer)
 {
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-	return -1;
+	if (!offer || !offer.uri_list) return;
+	@pool()
+	{
+		DString list = dstring::temp();
+		self.read_offer(offer.proxy, MIME_URI_LIST, &list);
+		linux::uri_list_paths(list.str_view(), &self.drops);
+	};
+
+	if (wl.wl_proxy_get_version(offer.proxy) >= 3)
+	{
+		(void)wl_call(offer.proxy, DataOfferOp.FINISH);
+	}
+	wl.wl_display_flush(self.display);
 }
 
-// --- X11 (XDND v5) -----------------------------------------------------------
+// ============================================================================
+// X11 drag-and-drop (XDND v5)
+// ============================================================================
+module c3w::x11 @feat(LINUX);
+import c3w::linux;
+
+fn String X11Window.take_drops(&self, Allocator allocator) @dynamic
+{
+	String view = self.drops.str_view();
+	if (view.len == 0) return {};
+	String copy = view.copy(allocator);
+	self.drops.clear();
+	return copy;
+}
 
 <* Advertise XDND v5 support on the X11 window and intern its protocol atoms. *>
-fn void x11_drop_init(X11Window* self)
+fn void X11Window.drop_init(&self)
 {
-	self.atom_xdnd_aware = x11_intern_atom(self.connection, "XdndAware");
-	self.atom_xdnd_enter = x11_intern_atom(self.connection, "XdndEnter");
-	self.atom_xdnd_position = x11_intern_atom(self.connection, "XdndPosition");
-	self.atom_xdnd_status = x11_intern_atom(self.connection, "XdndStatus");
-	self.atom_xdnd_leave = x11_intern_atom(self.connection, "XdndLeave");
-	self.atom_xdnd_drop = x11_intern_atom(self.connection, "XdndDrop");
-	self.atom_xdnd_finished = x11_intern_atom(self.connection, "XdndFinished");
-	self.atom_xdnd_selection = x11_intern_atom(self.connection, "XdndSelection");
-	self.atom_xdnd_type_list = x11_intern_atom(self.connection, "XdndTypeList");
-	self.atom_xdnd_action_copy = x11_intern_atom(self.connection, "XdndActionCopy");
-	self.atom_uri_list = x11_intern_atom(self.connection, "text/uri-list");
-	self.atom_xdnd_property = x11_intern_atom(self.connection, "_C3W_DND_DROP");
+	if (!self.connection) return;
+
+	self.atom_xdnd_aware       = intern_atom(self.connection, "XdndAware");
+	self.atom_xdnd_enter       = intern_atom(self.connection, "XdndEnter");
+	self.atom_xdnd_position    = intern_atom(self.connection, "XdndPosition");
+	self.atom_xdnd_status      = intern_atom(self.connection, "XdndStatus");
+	self.atom_xdnd_leave       = intern_atom(self.connection, "XdndLeave");
+	self.atom_xdnd_drop        = intern_atom(self.connection, "XdndDrop");
+	self.atom_xdnd_finished    = intern_atom(self.connection, "XdndFinished");
+	self.atom_xdnd_selection   = intern_atom(self.connection, "XdndSelection");
+	self.atom_xdnd_type_list   = intern_atom(self.connection, "XdndTypeList");
+	self.atom_xdnd_action_copy = intern_atom(self.connection, "XdndActionCopy");
+	self.atom_uri_list         = intern_atom(self.connection, "text/uri-list");
+	self.atom_xdnd_property    = intern_atom(self.connection, "_C3W_DND_DROP");
 	if (self.atom_xdnd_aware == 0) return;
 
 	uint version = 5;
-	xcbChangeProperty(
-		self.connection,
-		XcbProp.PROP_MODE_REPLACE,
-		self.window,
-		self.atom_xdnd_aware,
-		X_ATOM_ATOM,
-		32,
-		1,
-		(char*)&version
+	xcb.xcb_change_property(
+		self.connection, XcbPropMode.REPLACE, self.window,
+		self.atom_xdnd_aware, XcbAtomId.ATOM, 32, 1, &version
 	);
-	xcbFlush(self.connection);
+	xcb.xcb_flush(self.connection);
 }
 
-fn bool x11_source_offers_uri(X11Window* self, uint source) @local
+fn bool X11Window.source_offers_uri(&self, XcbWindow source)
 {
-	if (source == 0 || self.atom_xdnd_type_list == 0 || !x11_clipboard_load(self)) return false;
-	void* reply = xcbGetPropertyReply(
+	if (source == 0 || self.atom_xdnd_type_list == 0) return false;
+	void* reply = xcb.xcb_get_property_reply(
 		self.connection,
-		xcbGetProperty(self.connection, 0, source, self.atom_xdnd_type_list, X_ATOM_ATOM, 0, 1024),
+		xcb.xcb_get_property(self.connection, 0, source, self.atom_xdnd_type_list, XcbAtomId.ATOM, 0, 1024),
 		null
 	);
-	if (reply == null) return false;
+	if (!reply) return false;
 	defer free(reply);
-	int bytes = xcbGetPropertyValueLength(reply);
+
+	CInt bytes = xcb.xcb_get_property_value_length(reply);
 	if (bytes < 4) return false;
-	uint* atoms = (uint*)xcbGetPropertyValue(reply);
-	if (atoms == null) return false;
-	int count = bytes / 4;
-	for (int i = 0; i < count; i++)
+	XcbAtom* atoms = (XcbAtom*)xcb.xcb_get_property_value(reply);
+	if (!atoms) return false;
+
+	sz count = (sz)bytes / 4;
+	for (sz i = 0; i < count; i++)
 	{
 		if (atoms[i] == self.atom_uri_list) return true;
 	}
 	return false;
 }
 
-fn void x11_send_xdnd_finished(X11Window* self, bool accepted) @local
+fn void X11Window.send_xdnd_finished(&self, bool accepted)
 {
-	uint source = self.xdnd_source;
+	XcbWindow source = self.xdnd_source;
 	self.xdnd_source = 0;
 	self.xdnd_has_uri = false;
-	if (source == 0 || self.atom_xdnd_finished == 0 || !x11_clipboard_load(self)) return;
-	WmStateEvent finished = {
-		.response_type = 33,
+	if (source == 0 || self.atom_xdnd_finished == 0) return;
+
+	ClientMessageEvent finished = {
+		.response_type = XcbEventType.CLIENT_MESSAGE,
 		.format = 32,
 		.window = source,
 		.type = self.atom_xdnd_finished,
-		.data0 = (uint)(uptr)self.window,
-		.data1 = accepted ? 1 : 0,
-		.data2 = accepted ? self.atom_xdnd_action_copy : 0,
+		.data32 = {
+			(uint)self.window,
+			accepted ? 1 : 0,
+			accepted ? (uint)self.atom_xdnd_action_copy : 0,
+			0,
+			0,
+		},
 	};
-	xcbSendEventRaw(self.connection, 0, source, 0, &finished);
-	xcbFlush(self.connection);
+	xcb.xcb_send_event(self.connection, 0, source, 0, &finished);
+	xcb.xcb_flush(self.connection);
 }
 
 <* Handle XDND ClientMessages (Enter, Position, Leave, Drop). *>
-fn void x11_drop_client_message(X11Window* self, WmStateEvent* msg)
+fn void X11Window.handle_drop_client_message(&self, ClientMessageEvent* msg)
 {
 	if (self.atom_xdnd_aware == 0 || msg.type == 0) return;
 
 	if (msg.type == self.atom_xdnd_enter)
 	{
-		self.xdnd_source = msg.data0;
-		self.xdnd_version = (msg.data1 >> 24) & 0xFF;
+		self.xdnd_source = (XcbWindow)msg.data32[0];
+		self.xdnd_version = (msg.data32[1] >> 24) & 0xFF;
 		self.xdnd_has_uri = false;
 		if (self.atom_uri_list == 0) return;
-		if ((msg.data1 & 1) != 0)
+
+		if ((msg.data32[1] & 1) != 0)
 		{
-			self.xdnd_has_uri = x11_source_offers_uri(self, self.xdnd_source);
+			self.xdnd_has_uri = self.source_offers_uri(self.xdnd_source);
 		}
 		else
 		{
-			self.xdnd_has_uri = msg.data2 == self.atom_uri_list
-				|| msg.data3 == self.atom_uri_list
-				|| msg.data4 == self.atom_uri_list;
+			uint target = (uint)self.atom_uri_list;
+			self.xdnd_has_uri = msg.data32[2] == target
+				|| msg.data32[3] == target
+				|| msg.data32[4] == target;
 		}
 		return;
 	}
 
 	if (msg.type == self.atom_xdnd_position)
 	{
-		if (!x11_clipboard_load(self)) return;
-		if (msg.data0 != 0) self.xdnd_source = msg.data0;
+		if (msg.data32[0] != 0) self.xdnd_source = (XcbWindow)msg.data32[0];
 		if (self.xdnd_source == 0) return;
-		WmStateEvent status = {
-			.response_type = 33,
+
+		ClientMessageEvent status = {
+			.response_type = XcbEventType.CLIENT_MESSAGE,
 			.format = 32,
 			.window = self.xdnd_source,
 			.type = self.atom_xdnd_status,
-			.data0 = (uint)(uptr)self.window,
-			.data1 = self.xdnd_has_uri ? 1 : 0,
-			.data2 = 0,
-			.data3 = 0,
-			.data4 = self.xdnd_has_uri ? self.atom_xdnd_action_copy : 0,
+			.data32 = {
+				(uint)self.window,
+				self.xdnd_has_uri ? 1 : 0,
+				0,
+				0,
+				self.xdnd_has_uri ? (uint)self.atom_xdnd_action_copy : 0,
+			},
 		};
-		xcbSendEventRaw(self.connection, 0, self.xdnd_source, 0, &status);
-		xcbFlush(self.connection);
+		xcb.xcb_send_event(self.connection, 0, self.xdnd_source, 0, &status);
+		xcb.xcb_flush(self.connection);
 		return;
 	}
 
@@ -286,49 +231,46 @@ fn void x11_drop_client_message(X11Window* self, WmStateEvent* msg)
 
 	if (msg.type == self.atom_xdnd_drop)
 	{
-		if (msg.data0 != 0) self.xdnd_source = msg.data0;
-		if (!self.xdnd_has_uri || !x11_clipboard_load(self))
+		if (msg.data32[0] != 0) self.xdnd_source = (XcbWindow)msg.data32[0];
+		if (!self.xdnd_has_uri)
 		{
-			x11_send_xdnd_finished(self, false);
+			self.send_xdnd_finished(false);
 			return;
 		}
-		uint time = self.xdnd_version >= 1 ? msg.data2 : 0;
-		xcbConvertSelection(
-			self.connection,
-			(uint)(uptr)self.window,
-			self.atom_xdnd_selection,
-			self.atom_uri_list,
-			self.atom_xdnd_property,
-			time
+		uint time = self.xdnd_version >= 1 ? msg.data32[2] : 0;
+		xcb.xcb_convert_selection(
+			self.connection, self.window, self.atom_xdnd_selection,
+			self.atom_uri_list, self.atom_xdnd_property, time
 		);
-		xcbFlush(self.connection);
+		xcb.xcb_flush(self.connection);
 	}
 }
 
 <* Read the converted XdndSelection property and finish the drop handshake. *>
-fn void x11_drop_selection(X11Window* self, KeyPressEvent* event)
+fn void X11Window.handle_drop_selection(&self, GenericEvent* event)
 {
 	SelectionNotifyEvent* notify = (SelectionNotifyEvent*)event;
 	if (self.atom_xdnd_selection == 0 || notify.selection != self.atom_xdnd_selection) return;
+
 	bool accepted = false;
-	if (notify.property != 0 && x11_clipboard_load(self))
+	if (notify.property != 0)
 	{
-		void* reply = xcbGetPropertyReply(
+		void* reply = xcb.xcb_get_property_reply(
 			self.connection,
-			xcbGetProperty(self.connection, 1, (uint)(uptr)self.window, notify.property, 0, 0, 1 << 24),
+			xcb.xcb_get_property(self.connection, 1, self.window, notify.property, 0, 0, 1 << 24),
 			null
 		);
-		if (reply != null)
+		if (reply)
 		{
-			int len = xcbGetPropertyValueLength(reply);
-			char* value = (char*)xcbGetPropertyValue(reply);
-			if (len > 0 && value != null)
+			defer free(reply);
+			CInt len = xcb.xcb_get_property_value_length(reply);
+			char* value = (char*)xcb.xcb_get_property_value(reply);
+			if (len > 0 && value)
 			{
-				uri_list_paths((String)value[:len], &self.drops);
+				linux::uri_list_paths((String)value[:(sz)len], &self.drops);
 				accepted = true;
 			}
-			free(reply);
 		}
 	}
-	x11_send_xdnd_finished(self, accepted);
+	self.send_xdnd_finished(accepted);
 }
