@@ -17,6 +17,12 @@
 module c3w;
 import std::collections::enumset, std::collections::list;
 
+<* Force the X11 display backend on Linux (`-D X11`). *>
+$featdef X11;
+
+<* Force the Wayland display backend on Linux (`-D WAYLAND`). *>
+$featdef WAYLAND;
+
 <* Failure modes for window and surface creation. *>
 excuse FAILED_OPENING_WINDOW, SURFACE_CREATION_FAILED;
 
