@@ -22,6 +22,122 @@ alias Buffer = void*;
 const uint WL_MARSHAL_FLAG_DESTROY = 1 << 0;
 const uint WL_SHM_FORMAT_ARGB8888  = 0;
 
+<* Standard Wayland surface points per detented wheel notch when neither axis_value120 nor axis_discrete arrives. *>
+const double WAYLAND_POINTS_PER_NOTCH = 15.0;
+
+<* Wayland wl_pointer.axis_source codes. *>
+constset WlAxisSource : inline uint
+{
+	WHEEL      = 0,
+	FINGER     = 1,
+	CONTINUOUS = 2,
+	WHEEL_TILT = 3,
+}
+
+<* Pending wl_pointer axis events buffered until wl_pointer.frame commits them. *>
+struct WaylandScrollFrame
+{
+	double[2] axis;
+	CInt[2] discrete;
+	CInt[2] value120;
+	bool[2] has_axis;
+	bool[2] has_discrete;
+	bool[2] has_value120;
+	bool precise;
+}
+
+<*
+ Buffer a wl_pointer.axis delta in surface points until frame commit.
+
+ @param axis : "0 = vertical, 1 = horizontal"
+ @param amount : "Surface points (positive = down / right)"
+*>
+fn void WaylandScrollFrame.add_axis(&self, uint axis, double amount)
+{
+	if (axis >= 2 || amount == 0.0) return;
+	self.axis[axis] += amount;
+	self.has_axis[axis] = true;
+}
+
+<*
+ Buffer a wl_pointer.axis_discrete detent count until frame commit.
+
+ @param axis : "0 = vertical, 1 = horizontal"
+ @param steps : "Discrete wheel detents (positive = down / right)"
+*>
+fn void WaylandScrollFrame.add_discrete(&self, uint axis, CInt steps)
+{
+	if (axis >= 2 || steps == 0) return;
+	self.discrete[axis] += steps;
+	self.has_discrete[axis] = true;
+}
+
+<*
+ Buffer a wl_pointer.axis_value120 high-resolution step until frame commit.
+
+ @param axis : "0 = vertical, 1 = horizontal"
+ @param value120 : "1/120th wheel detents (positive = down / right)"
+*>
+fn void WaylandScrollFrame.add_value120(&self, uint axis, CInt value120)
+{
+	if (axis >= 2 || value120 == 0) return;
+	self.value120[axis] += value120;
+	self.has_value120[axis] = true;
+}
+
+<*
+ Record the wl_pointer.axis_source for this scroll frame.
+
+ @param source : "wl_pointer.axis_source value"
+*>
+fn void WaylandScrollFrame.set_source(&self, uint source)
+{
+	if (source == WlAxisSource.FINGER || source == WlAxisSource.CONTINUOUS)
+	{
+		self.precise = true;
+	}
+}
+
+<*
+ Commit buffered axis events into input and reset this frame.
+
+ Prefers axis_value120 (fractional notches), then axis_discrete (integer notches),
+ and finally axis (surface points when precise, else divided by WAYLAND_POINTS_PER_NOTCH).
+
+ @param [&inout] input : "Per-frame input accumulator"
+*>
+fn void WaylandScrollFrame.flush(&self, InputState* input)
+{
+	double[2] deltas;
+	bool has_delta = false;
+	bool precise = false;
+
+	for (sz i = 0; i < 2; i++)
+	{
+		if (self.has_value120[i])
+		{
+			deltas[i] = (double)self.value120[i] / 120.0;
+			has_delta = true;
+		}
+		else if (self.has_discrete[i])
+		{
+			deltas[i] = (double)self.discrete[i];
+			has_delta = true;
+		}
+		else if (self.has_axis[i])
+		{
+			deltas[i] = self.precise ? self.axis[i] : self.axis[i] / WAYLAND_POINTS_PER_NOTCH;
+			if (self.precise) precise = true;
+			has_delta = true;
+		}
+	}
+
+	*self = {};
+	if (!has_delta) return;
+	// Vertical Wayland axis is positive downward; negate for + = up, keeping +x = right.
+	input.record_scroll(deltas[1], -deltas[0], precise);
+}
+
 // Protocol opcodes grouped by Wayland interface.
 constset WlDisplayOp : inline uint   { GET_REGISTRY = 1 }
 constset WlRegistryOp : inline uint  { BIND = 0 }
@@ -201,7 +317,9 @@ alias FnPtrLeave = fn void(WaylandWindow*, Pointer, uint serial, Surface);
 alias FnPtrMotion = fn void(WaylandWindow*, Pointer, uint time, CInt x, CInt y);
 alias FnPtrButton = fn void(WaylandWindow*, Pointer, uint serial, uint time, uint button, uint state);
 alias FnPtrAxis = fn void(WaylandWindow*, Pointer, uint time, uint axis, CInt value);
+alias FnPtrFrame = fn void(WaylandWindow*, Pointer);
 alias FnPtrAxisSource = fn void(WaylandWindow*, Pointer, uint source);
+alias FnPtrAxisStep = fn void(WaylandWindow*, Pointer, uint axis, CInt value);
 alias FnOutputScale = fn void(WaylandWindow*, Proxy output, CInt factor);
 alias FnLockedPointerEvent = fn void(WaylandWindow*, Proxy locked);
 alias FnRelativeMotion = fn void(WaylandWindow*, Proxy rel, uint hi, uint lo, CInt dx, CInt dy, CInt dx_raw, CInt dy_raw);
@@ -216,7 +334,7 @@ struct OutputListener @local      { void* geometry; void* mode; void* done; FnOu
 struct LockedPointerListener @local   { FnLockedPointerEvent locked; FnLockedPointerEvent unlocked; }
 struct RelativePointerListener @local { FnRelativeMotion relative_motion; }
 
-// Covers wl_pointer up to v7 (wl_seat is capped at v7 in registry_bind).
+// Covers wl_pointer up to v8 (wl_seat is capped at v8 in registry_bind).
 struct PointerListener @local
 {
 	FnPtrEnter enter;
@@ -224,10 +342,11 @@ struct PointerListener @local
 	FnPtrMotion motion;
 	FnPtrButton button;
 	FnPtrAxis axis;
-	void* frame;
+	FnPtrFrame frame;
 	FnPtrAxisSource axis_source;
 	void* axis_stop;
-	void* axis_discrete;
+	FnPtrAxisStep axis_discrete;
+	FnPtrAxisStep axis_value120;
 }
 
 struct VkWaylandSurfaceCreateInfo @local
@@ -257,6 +376,7 @@ struct WaylandWindow (LinuxBackend)
 
 	// Borrowed InputState pointer active only during poll(); null otherwise.
 	InputState* active_input;
+	WaylandScrollFrame pending_scroll;
 	float[<2>] mouse_pos;
 	bool close_requested;
 
@@ -476,25 +596,35 @@ fn void on_pointer_button(WaylandWindow* self, Pointer pointer, uint serial, uin
 fn void on_pointer_axis(WaylandWindow* self, Pointer pointer, uint time, uint axis, CInt value) @local
 {
 	if (value == 0 || !self.active_input) return;
-	double amount = fixed_to_double(value);
-	if (axis == 1)
+	self.pending_scroll.add_axis(axis, fixed_to_double(value));
+	if (wl.wl_proxy_get_version(pointer) < 5)
 	{
-		self.active_input.record_scroll(amount, 0);
+		self.pending_scroll.flush(self.active_input);
 	}
-	else
-	{
-		// Vertical Wayland axis is positive downward; negate for + = up.
-		self.active_input.record_scroll(0, -amount);
-	}
+}
+
+fn void on_pointer_frame(WaylandWindow* self, Pointer pointer) @local
+{
+	if (!self.active_input) return;
+	self.pending_scroll.flush(self.active_input);
 }
 
 fn void on_pointer_axis_source(WaylandWindow* self, Pointer pointer, uint source) @local
 {
-	// 1 = finger, 2 = continuous (trackpad / touch surface).
-	if (self.active_input && (source == 1 || source == 2))
-	{
-		self.active_input.scroll_precise = true;
-	}
+	if (!self.active_input) return;
+	self.pending_scroll.set_source(source);
+}
+
+fn void on_pointer_axis_discrete(WaylandWindow* self, Pointer pointer, uint axis, CInt discrete) @local
+{
+	if (discrete == 0 || !self.active_input) return;
+	self.pending_scroll.add_discrete(axis, discrete);
+}
+
+fn void on_pointer_axis_value120(WaylandWindow* self, Pointer pointer, uint axis, CInt value120) @local
+{
+	if (value120 == 0 || !self.active_input) return;
+	self.pending_scroll.add_value120(axis, value120);
 }
 
 fn void on_output_scale(WaylandWindow* self, Proxy output, CInt factor) @local
@@ -538,8 +668,9 @@ fn void on_registry_global(WaylandWindow* self, Registry registry, uint name, ZS
 		case "wl_shm":
 			self.shm = registry_bind(registry, wl.wl_shm_interface, name, 1);
 		case "wl_seat":
-			// Cap at v7 to match PointerListener's 9 slots.
-			self.seat = registry_bind(registry, wl.wl_seat_interface, name, min(version, 7u));
+			// Cap at v8 to match PointerListener's 10 slots (includes axis_value120).
+			uint max_seat = min((uint)wl.wl_seat_interface.version, 8u);
+			self.seat = registry_bind(registry, wl.wl_seat_interface, name, min(version, max_seat));
 			if (self.seat) wl.wl_proxy_add_listener(self.seat, &seat_listener, self);
 		case "wl_data_device_manager":
 			self.data_device_manager = registry_bind(registry, wl.wl_data_device_manager_interface, name, min(version, 3u));
@@ -579,7 +710,8 @@ LockedPointerListener locked_ptr_listener @local   = { &on_locked_pointer_locked
 RelativePointerListener rel_ptr_listener @local    = { &on_relative_motion };
 PointerListener pointer_listener @local            = {
 	&on_pointer_enter, &on_pointer_leave, &on_pointer_motion, &on_pointer_button,
-	&on_pointer_axis, &noop_callback, &on_pointer_axis_source, &noop_callback, &noop_callback,
+	&on_pointer_axis, &on_pointer_frame, &on_pointer_axis_source, &noop_callback,
+	&on_pointer_axis_discrete, &on_pointer_axis_value120,
 };
 
 // --- Lifecycle & LinuxBackend implementation ---

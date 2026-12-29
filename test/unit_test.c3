@@ -157,7 +157,7 @@ fn void input_state_local_clipboard()
 }
 
 module c3w_linux_tests @test @feat(LINUX);
-import c3w, c3w::linux, std::core::test;
+import c3w, c3w::linux, c3w::wayland, std::core::test;
 
 fn void scancodes_are_unique_and_roundtrip()
 {
@@ -203,4 +203,113 @@ fn void uri_list_parses_local_files_only()
 		out.str_view(),
 		"/tmp/hello world.glb\n/home/user/café.png\n/tmp/bad%ZZescape.txt\n"
 	);
+}
+
+fn void wayland_scroll_value120_wheel_and_hires()
+{
+	InputState input;
+	input.init(mem);
+	defer input.free();
+
+	WaylandScrollFrame frame;
+	frame.set_source(WlAxisSource.WHEEL);
+	frame.add_axis(0, -15.0);
+	frame.add_value120(0, -120);
+	frame.flush(&input);
+
+	test::eq_approx(input.scroll_y, 1.0, delta: 1e-6);
+	test::eq_approx(input.scroll_x, 0.0, delta: 1e-6);
+	test::@check(!input.scroll_precise);
+	test::@check(input.keys.is_pressed(MOUSE_SCROLL_UP));
+	test::@check(!input.keys.is_pressed(MOUSE_SCROLL_DOWN));
+
+	input.begin_frame();
+	frame.set_source(WlAxisSource.WHEEL);
+	frame.add_axis(0, 3.75);
+	frame.add_value120(0, 30);
+	frame.flush(&input);
+
+	test::eq_approx(input.scroll_y, -0.25, delta: 1e-6);
+	test::@check(!input.scroll_precise);
+	test::@check(input.keys.is_pressed(MOUSE_SCROLL_DOWN));
+	test::@check(!input.keys.is_pressed(MOUSE_SCROLL_UP));
+
+	input.begin_frame();
+	frame.set_source(WlAxisSource.WHEEL_TILT);
+	frame.add_axis(1, 15.0);
+	frame.add_value120(1, 120);
+	frame.flush(&input);
+
+	test::eq_approx(input.scroll_y, 0.0, delta: 1e-6);
+	test::eq_approx(input.scroll_x, 1.0, delta: 1e-6);
+	test::@check(!input.scroll_precise);
+}
+
+fn void wayland_scroll_discrete_v5_to_v7()
+{
+	InputState input;
+	input.init(mem);
+	defer input.free();
+
+	WaylandScrollFrame frame;
+	frame.set_source(WlAxisSource.WHEEL);
+	frame.add_discrete(0, -1);
+	frame.add_axis(0, -15.0);
+	frame.flush(&input);
+
+	test::eq_approx(input.scroll_y, 1.0, delta: 1e-6);
+	test::eq_approx(input.scroll_x, 0.0, delta: 1e-6);
+	test::@check(!input.scroll_precise);
+	test::@check(input.keys.is_pressed(MOUSE_SCROLL_UP));
+}
+
+fn void wayland_scroll_trackpad_precise_points()
+{
+	InputState input;
+	input.init(mem);
+	defer input.free();
+
+	WaylandScrollFrame frame;
+	frame.set_source(WlAxisSource.FINGER);
+	frame.add_axis(0, -6.0);
+	frame.add_axis(1, 2.5);
+	frame.flush(&input);
+
+	test::eq_approx(input.scroll_y, 6.0, delta: 1e-6);
+	test::eq_approx(input.scroll_x, 2.5, delta: 1e-6);
+	test::@check(input.scroll_precise);
+	test::@check(input.keys.is_pressed(MOUSE_SCROLL_UP));
+}
+
+fn void wayland_scroll_axis_only_fallback()
+{
+	InputState input;
+	input.init(mem);
+	defer input.free();
+
+	WaylandScrollFrame frame;
+	frame.add_axis(0, 15.0);
+	frame.flush(&input);
+
+	test::eq_approx(input.scroll_y, -1.0, delta: 1e-6);
+	test::eq_approx(input.scroll_x, 0.0, delta: 1e-6);
+	test::@check(!input.scroll_precise);
+	test::@check(input.keys.is_pressed(MOUSE_SCROLL_DOWN));
+}
+
+fn void wayland_scroll_empty_frame_is_noop()
+{
+	InputState input;
+	input.init(mem);
+	defer input.free();
+
+	WaylandScrollFrame frame;
+	frame.set_source(WlAxisSource.FINGER);
+	frame.flush(&input);
+
+	test::eq_approx(input.scroll_y, 0.0, delta: 1e-6);
+	test::eq_approx(input.scroll_x, 0.0, delta: 1e-6);
+	test::@check(!input.scroll_precise);
+	test::@check(!input.keys.is_pressed(MOUSE_SCROLL_UP));
+	test::@check(!input.keys.is_pressed(MOUSE_SCROLL_DOWN));
 }

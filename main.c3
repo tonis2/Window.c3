@@ -696,13 +696,23 @@ fn void Window.set_pointer_lock(&self, bool locked)
 <* Whether the pointer is currently locked. *>
 fn bool Window.pointer_locked(&self) => self.input.pointer_locked;
 
-<* Accumulated vertical scroll delta over the last poll() (+ = up / away). *>
+<*
+ Accumulated vertical scroll delta over the last poll() (+ = up / away).
+
+ Reports wheel notches (fractional for high-resolution wheels) when scroll_precise()
+ is false, or surface points when scroll_precise() is true.
+*>
 fn float Window.scroll(&self) => (float)self.input.scroll_y;
 
-<* Accumulated horizontal scroll delta over the last poll() (+ = right). *>
+<*
+ Accumulated horizontal scroll delta over the last poll() (+ = right).
+
+ Reports wheel notches (fractional for high-resolution wheels) when scroll_precise()
+ is false, or surface points when scroll_precise() is true.
+*>
 fn float Window.scroll_x(&self) => (float)self.input.scroll_x;
 
-<* Whether the last poll()'s scroll came from a continuous device such as a trackpad. *>
+<* Whether the last poll()'s scroll came from a continuous device (surface points) rather than a wheel (notches). *>
 fn bool Window.scroll_precise(&self) => self.input.scroll_precise;
 
 <* UTF-8 text typed during the last poll(). Borrowed: valid until the next poll(). *>

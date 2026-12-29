@@ -59,7 +59,7 @@ fn void main()
 - `fn float[<2>] Window.mouse_pos(&self)` — Window-relative pointer coordinates in logical units, bottom-left origin (`+y` up).
 - `fn float[<2>] Window.mouse_delta(&self)` — Pointer movement over the last `poll()` in logical units (`+x` right, `+y` up).
 - `fn void Window.set_pointer_lock(&self, bool locked)` / `fn bool Window.pointer_locked(&self)` — Hides the cursor and switches `mouse_delta()` to unbounded relative movement.
-- `fn float Window.scroll(&self)` / `fn float Window.scroll_x(&self)` / `fn bool Window.scroll_precise(&self)` — Accumulated scroll deltas (`+` = up / right) and continuous/trackpad flag for the last `poll()`.
+- `fn float Window.scroll(&self)` / `fn float Window.scroll_x(&self)` / `fn bool Window.scroll_precise(&self)` — Accumulated scroll deltas (`+` = up / right) and continuous/trackpad flag for the last `poll()`. Reports wheel notches (fractional for high-resolution wheels) when `scroll_precise()` is `false`, or surface points when `scroll_precise()` is `true`.
 - `fn String Window.text(&self)` — Borrowed UTF-8 printable text typed during the last `poll()`.
 
 ### Window State, Cursor, Clipboard, Drops & Vulkan
